@@ -331,6 +331,7 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	current, ok := c.windowNumber(c.id.WindowID)
 	if !ok {
 		log.WithContext(ctx).Errorf("failed to carry data on from window: %v", c.id.WindowID)
+		newState.LastWindow = stateStruct.LastWindow
 		return newState
 	}
 	// a late window does not turn back the time
