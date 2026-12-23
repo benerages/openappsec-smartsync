@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash  # with pipefail, which the default does not have
+
 jobs:
   image:
     runs-on: ubuntu-latest  # x64; upstream has no images for ARM

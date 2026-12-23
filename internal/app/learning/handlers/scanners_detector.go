@@ -10,6 +10,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork of benerages, see README.md
 
 package handlers
 
@@ -102,13 +103,19 @@ func (s *ScannersDetectorHandler) NewState() models.State {
 //ProcessData gets the last state and update the state according to the collected data
 func (s *ScannersDetectorHandler) ProcessData(ctx context.Context, state models.State) models.State {
 	log.WithContext(ctx).Infof("processing scanner detector")
-	mergedSnapshots := scannersDetectMergedData{Monitor: map[string]map[string]map[string]bool{}}
 	sdState := state.(*scannerState)
 	sdState.LastMonitors = append(sdState.LastMonitors, s.mergedMonitors)
 	if len(sdState.LastMonitors) > maxRetention {
 		sdState.LastMonitors = sdState.LastMonitors[len(sdState.LastMonitors)-maxRetention:]
 	}
-	mergeStateToSnapshot(sdState, mergedSnapshots)
+	s.FindScanners(ctx, sdState)
+	return sdState
+}
+
+// FindScanners finds the sources to filter in the windows of this state
+func (s *ScannersDetectorHandler) FindScanners(ctx context.Context, state models.State) {
+	mergedSnapshots := scannersDetectMergedData{Monitor: map[string]map[string]map[string]bool{}}
+	mergeStateToSnapshot(state.(*scannerState), mergedSnapshots)
 
 	s.sourcesToFilter = map[string]bool{}
 	for source, keys := range mergedSnapshots.Monitor {
@@ -131,7 +138,6 @@ func (s *ScannersDetectorHandler) ProcessData(ctx context.Context, state models.
 			}
 		}
 	}
-	return sdState
 }
 
 func mergeStateToSnapshot(sdState *scannerState, mergedSnapshots scannersDetectMergedData) {

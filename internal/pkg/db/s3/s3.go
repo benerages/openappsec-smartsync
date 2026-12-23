@@ -10,6 +10,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork of benerages, see README.md
 
 package s3repository
 
@@ -93,17 +94,18 @@ func (a *Adapter) initialize(c Configuration) error {
 }
 
 // GetFileRaw - download file, return raw data and true if data was decompressed
+// The error for a damaged file has the class ClassBadInput, unlike the one for a file that could not be read.
 func (a *Adapter) GetFileRaw(ctx context.Context, tenantID string, path string) ([]byte, bool, error) {
 	if path[:1] != "/" {
 		path = "/" + path
 	}
 	path = a.baseURL + path
-	resp, err := a.getFile(ctx, tenantID, path)
+	resp, err := a.getFileWithRetry(ctx, tenantID, path)
 	if err != nil {
 		return []byte{}, false, errors.Wrapf(err, "failed to get file %v", path)
 	}
 	if resp == nil || len(resp) == 0 {
-		return []byte{}, false, errors.Errorf("got empty file: %v", path)
+		return []byte{}, false, errors.Errorf("got empty file: %v", path).SetClass(errors.ClassBadInput)
 	}
 
 	//might be compressed
@@ -112,13 +114,13 @@ func (a *Adapter) GetFileRaw(ctx context.Context, tenantID string, path string) 
 		compressor, err := gzip.NewReader(b)
 		if err != nil {
 			log.WithContext(ctx).Warnf("failed to create reader, err: %v", err)
-			return []byte{}, false, errors.Wrapf(err, "failed to create reader %v", string(resp))
+			return []byte{}, false, errors.Wrapf(err, "failed to create reader %v", string(resp)).SetClass(errors.ClassBadInput)
 		}
 		decompressed, err := ioutil.ReadAll(compressor)
 		defer compressor.Close()
 		if err != nil && !errs.Is(err, io.ErrUnexpectedEOF) {
 			log.WithContext(ctx).Warnf("failed to decompress, err: %v, is EOF: %v", err, err == io.EOF)
-			return []byte{}, false, errors.Wrapf(err, "failed to decompress %v", string(resp))
+			return []byte{}, false, errors.Wrapf(err, "failed to decompress %v", string(resp)).SetClass(errors.ClassBadInput)
 		}
 		log.WithContext(ctx).Infof(
 			"decompress ok, compression ratio %v", float64(len(decompressed))/float64(len(resp)),
@@ -138,10 +140,31 @@ func (a *Adapter) GetFile(ctx context.Context, tenantID string, path string, out
 
 	err = json.Unmarshal(data, out)
 	if err != nil {
-		return isCompressed, errors.Wrapf(err, "failed to unmarshal %v", string(data))
+		return isCompressed, errors.Wrapf(err, "failed to unmarshal %v", string(data)).SetClass(errors.ClassBadInput)
 	}
 	log.WithContext(ctx).Debugf("got file: %v, post unmarshal: %v", path, out)
 	return isCompressed, nil
+}
+
+// getFileWithRetry tries again if the storage does not answer or has a problem of its own (ClassBadGateway)
+func (a *Adapter) getFileWithRetry(ctx context.Context, tenantID string, path string) ([]byte, error) {
+	var content []byte
+	var err error
+	for i := 0; i < maxRetries; i++ {
+		if i > 0 {
+			log.WithContext(ctx).Warnf("attempt %v to get %v: %v", i, path, err)
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(time.Second*time.Duration(i) + time.Millisecond*time.Duration(rand.Int()%1000)):
+			}
+		}
+		content, err = a.getFile(ctx, tenantID, path)
+		if !errors.IsClass(err, errors.ClassBadGateway) {
+			break
+		}
+	}
+	return content, err
 }
 
 func (a *Adapter) getFile(ctx context.Context, tenantID string, path string) ([]byte, error) {
@@ -161,7 +184,7 @@ func (a *Adapter) getFile(ctx context.Context, tenantID string, path string) ([]
 
 	resp, err := a.HTTPClient.Do(req.WithContext(ctx))
 	if err != nil {
-		return []byte{}, errors.Wrapf(err, "failed to get from %v", u.String())
+		return []byte{}, errors.Wrapf(err, "failed to get from %v", u.String()).SetClass(errors.ClassBadGateway)
 	}
 	defer resp.Body.Close()
 
@@ -169,12 +192,16 @@ func (a *Adapter) getFile(ctx context.Context, tenantID string, path string) ([]
 		if resp.StatusCode == http.StatusNotFound {
 			return []byte{}, errors.Errorf("file %v not found", path).SetClass(errors.ClassNotFound)
 		}
-		return []byte{}, errors.Errorf("get %v failed, status: %v", u.String(), resp.Status)
+		err := errors.Errorf("get %v failed, status: %v", u.String(), resp.Status)
+		if resp.StatusCode >= http.StatusInternalServerError {
+			return []byte{}, err.SetClass(errors.ClassBadGateway)
+		}
+		return []byte{}, err
 	}
 
 	resBody, bodyErr := ioutil.ReadAll(resp.Body)
 	if bodyErr != nil {
-		return []byte{}, errors.Errorf("read body from get file resp failed: %v", u.String(), bodyErr)
+		return []byte{}, errors.Wrapf(bodyErr, "read body from get file resp failed: %v", u.String()).SetClass(errors.ClassBadGateway)
 	}
 	return resBody, nil
 }

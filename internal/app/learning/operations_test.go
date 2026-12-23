@@ -16,16 +16,20 @@ import (
 	"openappsec.io/smartsync-service/models"
 )
 
-// memory keeps the files; those in gone are listed, but no longer there
+// memory keeps the files; those in gone are listed, but no longer there, and those with unreadable in the path give an error
 type memory struct {
-	mu    sync.Mutex
-	files map[string]string
-	gone  []string
+	mu         sync.Mutex
+	files      map[string]string
+	gone       []string
+	unreadable string
 }
 
 func (m *memory) GetFileRaw(_ context.Context, _ string, path string) ([]byte, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.unreadable != "" && strings.Contains(path, m.unreadable) {
+		return nil, false, errors.Errorf("get %v failed, status: 500", path)
+	}
 	data, ok := m.files[strings.TrimPrefix(path, "/")]
 	if !ok {
 		return nil, false, errors.Errorf("file %v not found", path).SetClass(errors.ClassNotFound)
@@ -38,7 +42,10 @@ func (m *memory) GetFile(ctx context.Context, tenantID string, path string, out 
 	if err != nil {
 		return false, errors.Wrap(err, "failed to get file")
 	}
-	return false, json.Unmarshal(data, out)
+	if err := json.Unmarshal(data, out); err != nil {
+		return false, errors.Wrap(err, "failed to unmarshal").SetClass(errors.ClassBadInput)
+	}
+	return false, nil
 }
 
 func (m *memory) PostFile(_ context.Context, _ string, path string, _ bool, data interface{}) error {
@@ -258,7 +265,8 @@ func TestWindowsWithoutTraffic(t *testing.T) {
 		"one is empty":          {"100_1 100_2 100_4", 25},
 		"every second is empty": {"100_1 100_3 100_5", 25},
 		"over midnight":         {"100_9 100_11 101_1", 25},
-		"24 hours":              {"100_1 100_2 101_3", 25},
+		"24 hours":              {"100_2 100_3 101_3", 25},
+		"one is too old":        {"100_1 100_3 101_3", 0},
 		"too old":               {"100_1 100_2 101_4", 0},
 		"counted only once":     {"100_1 100_2 100_4 100_6 100_8 100_10", 50}, // two times three sources
 	} {
@@ -487,6 +495,184 @@ func TestNeverLearnedPathsDoNotWait(t *testing.T) {
 		sync1(t, m, syncType, "window_1_2")
 		if data, ok := m.files[dir+"window_1_3/msrv/carry-on.data"]; ok {
 			t.Errorf("%v: carried on: %v", syncType, data)
+		}
+	}
+}
+
+// scanner is the data of a source that sends the same to three parameters
+func scanner(source string) string {
+	return fmt.Sprintf(`{"monitor":[{"key":%q,"value":[
+		{"key":"a","value":["x"]},{"key":"b","value":["x"]},{"key":"c","value":["x"]}]}]}`, source)
+}
+
+func TestCarriedDataGetsTooOld(t *testing.T) {
+	const other = `{"window_logger":[{"key":"other","value":[{"key":"","value":["z"]},{"key":"y","value":["z"]}]}]}`
+	for name, test := range map[string]struct {
+		sources map[int]string // window -> source; the other windows only have other traffic
+		want    float64
+	}{
+		"days apart":              {map[int]string{1200: "1", 1220: "2", 1240: "3"}, 0},
+		"one is too old":          {map[int]string{1200: "1", 1212: "2", 1214: "3"}, 0},
+		"within 24 hours":         {map[int]string{1200: "1", 1206: "2", 1213: "3"}, 25},
+		"the first one came back": {map[int]string{1200: "1", 1210: "1", 1211: "2", 1222: "3"}, 25},
+	} {
+		m := &memory{files: map[string]string{state: emptyData}}
+		for number := 1200; number <= 1240; number++ {
+			id := fmt.Sprintf("window_%d_%d", number/12, number%12)
+			data := other
+			if source, ok := test.sources[number]; ok {
+				data = window(`["`+source+`"]`, `["`+source+`"]`)
+			}
+			m.files["T/A/Indicators/Confidence/"+id+"/agent/data.data"] = data
+			sync1(t, m, models.IndicatorsConfidence, id)
+		}
+		if got := level(t, m); got != test.want {
+			t.Errorf("%v: level %v instead of %v", name, got, test.want)
+		}
+	}
+}
+
+func TestDamagedScannerStateIsReplaced(t *testing.T) {
+	const scanners = "T/A/ScannersDetector/remote/state.data"
+	for _, damaged := range []string{"", "{", `{"LastMonitors":[{"Monitor":{"9":{"a":{"x":true}}}},7]}`} {
+		m := &memory{files: map[string]string{state: emptyData, scanners: damaged,
+			"T/A/ScannersDetector/window_1_1/agent/data.data": scanner("1")}}
+		if got := learnWindows(t, m, "1_1:1,2,3"); got != 0 {
+			t.Errorf("%q: level %v, the scanner counts as a source", damaged, got)
+		}
+		if saved := m.files[scanners]; !json.Valid([]byte(saved)) || !strings.Contains(saved, `"1"`) || strings.Contains(saved, `"9"`) {
+			t.Errorf("%q: not replaced: %q", damaged, saved)
+		}
+	}
+}
+
+func TestUnreadableScannerStateIsKept(t *testing.T) {
+	const scanners = "T/A/ScannersDetector/remote/state.data"
+	m := &memory{files: map[string]string{state: emptyData, scanners: "kept"}, unreadable: scanners}
+	learnWindows(t, m, "1_1:1,2,3")
+	if got := m.files[scanners]; got != "kept" {
+		t.Errorf("replaced: %v", got)
+	}
+}
+
+func TestKnownScannersStayOut(t *testing.T) {
+	const second = "T/A/ScannersDetector/window_1_2/agent/data.data"
+	for name, unreadable := range map[string]string{"damaged": "", "unreadable": second} {
+		m := &memory{unreadable: unreadable, files: map[string]string{state: emptyData,
+			"T/A/ScannersDetector/window_1_1/agent/data.data": scanner("1"), second: ""}}
+		if got := learnWindows(t, m, "1_1:1", "1_2:1,2,3"); got != 0 {
+			t.Errorf("%v: level %v, the known scanner counts as a source", name, got)
+		}
+	}
+}
+
+func TestUnreadableCarriedDataIsNotLost(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	learnWindows(t, m, "1_1:1")
+	m.files["T/A/Indicators/Confidence/window_1_2/agent/data.data"] = window(`["2"]`, `["2"]`)
+	m.unreadable = "carry-on"
+	service, _ := NewLearnService(m, noLock{})
+	id := models.SyncID{TenantID: "T", AssetID: "A", Type: models.IndicatorsConfidence, WindowID: "window_1_2"}
+	if err := service.ProcessSyncRequest(context.Background(), id); err == nil {
+		t.Error("no error")
+	}
+	m.unreadable = ""
+	if got := learnWindows(t, m, "1_2:2", "1_3:3"); got != 25 {
+		t.Errorf("level %v instead of 25", got)
+	}
+}
+
+func TestDamagedCarriedDataDoesNotStopLearning(t *testing.T) {
+	for _, damaged := range []string{"", `{"window_logger":[{"key":"url_param#q","value":[{"key":"x","value":["8"]},7]}]}`} {
+		m := &memory{files: map[string]string{state: emptyData}}
+		learnWindows(t, m, "1_1:1")
+		m.files["T/A/Indicators/Confidence/window_1_2/msrv/carry-on.data"] = damaged
+		if got := learnWindows(t, m, "1_2:2,3", "1_3:4"); got != 25 {
+			t.Errorf("%q: level %v instead of 25", damaged, got)
+		}
+	}
+}
+
+func TestLevelIsNeverNegative(t *testing.T) {
+	const before = `{"version":1,"confidence_set":[],"confidence_levels":[{"key":"url_param#q","value":[{"key":"x","value":-1680}]}]}`
+	for name, data := range map[string]string{"new": emptyData, "saved by an earlier version": before} {
+		m := &memory{files: map[string]string{state: data}}
+		for i := 1; i <= 3; i++ {
+			id := fmt.Sprintf("window_1_%v", i)
+			m.files["T/A/Indicators/Confidence/"+id+"/agent/data.data"] = window(`["1","2","3","4"]`, `["1"]`)
+			m.files["T/A/ScannersDetector/"+id+"/agent/data.data"] = scanner("1")
+			sync1(t, m, models.IndicatorsConfidence, id)
+			if got := level(t, m); got != 0 {
+				t.Errorf("%v: level %v instead of 0", name, got)
+			}
+		}
+		if got := learnWindows(t, m, "1_4:5,6,7"); got != 25 {
+			t.Errorf("%v: level %v instead of 25", name, got)
+		}
+	}
+}
+
+func TestOnlyEnoughSourcesLowerTheLevel(t *testing.T) {
+	const learned = `{"version":1,"confidence_set":[],"confidence_levels":[{"key":"url_param#q","value":[{"key":"x","value":75}]}]}`
+	for name, test := range map[string]struct {
+		sources, scanner string
+		want             float64
+	}{
+		"one":                         {`["1"]`, "", 75},
+		"two":                         {`["1","2"]`, "", 75},
+		"three":                       {`["1","2","3"]`, "", 60},
+		"three, one of them scanning": {`["1","2","3"]`, "1", 75},
+	} {
+		m := &memory{files: map[string]string{state: learned, "T/A/Indicators/Confidence/window_1_1/agent/data.data": fmt.Sprintf(
+			`{"window_logger":[{"key":"url_param#q","value":[{"key":"","value":%v}]}]}`, test.sources)}}
+		if test.scanner != "" {
+			m.files["T/A/ScannersDetector/window_1_1/agent/data.data"] = scanner(test.scanner)
+		}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		if got := level(t, m); got != test.want {
+			t.Errorf("%v: level %v instead of %v", name, got, test.want)
+		}
+	}
+}
+
+// central is the data of a window with the indicator "x" of the parameter q, seen from these sources
+func central(sources string) string {
+	return fmt.Sprintf(`{"unifiedIndicators":{"trustedSources":[],"logger":{"url_param#q":{
+		"totalSources":%v,"indicators":{"x":%v},"types":{}}}}}`, sources, sources)
+}
+
+func TestCentralDataWithoutContent(t *testing.T) {
+	for _, empty := range []string{`{}`, `{"unifiedIndicators":null}`} {
+		m := &memory{files: map[string]string{state: emptyData,
+			"T/A/CentralizedData/window_1_1/agent1/data.data": empty,
+			"T/A/CentralizedData/window_1_1/agent2/data.data": central(`["1","2","3"]`)}}
+		sync1(t, m, models.CentralizedData, "window_1_1")
+		if got := level(t, m); got != 25 {
+			t.Errorf("%v: level %v instead of 25", empty, got)
+		}
+	}
+}
+
+func TestCentralDataIsCarriedOn(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	for number := 1; number <= 3; number++ {
+		id := fmt.Sprintf("window_1_%v", number)
+		m.files["T/A/CentralizedData/"+id+"/agent/data.data"] = central(fmt.Sprintf(`["%v"]`, number))
+		sync1(t, m, models.CentralizedData, id)
+	}
+	if got := level(t, m); got != 25 {
+		t.Errorf("level %v instead of 25", got)
+	}
+}
+
+func TestCentralDataWithoutScannerState(t *testing.T) {
+	const scanners = "T/A/ScannersDetector/remote/state.data"
+	for name, unreadable := range map[string]string{"damaged": "", "unreadable": scanners} {
+		m := &memory{unreadable: unreadable, files: map[string]string{state: emptyData, scanners: "",
+			"T/A/CentralizedData/window_1_1/agent/data.data": central(`["1","2","3"]`)}}
+		sync1(t, m, models.CentralizedData, "window_1_1")
+		if got := level(t, m); got != 25 {
+			t.Errorf("%v: level %v instead of 25", name, got)
 		}
 	}
 }
