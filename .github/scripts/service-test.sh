@@ -45,24 +45,35 @@ wait("storage", lambda: call("GET", STORAGE + "?list-type=2&prefix=T/")[0] == 20
 wait("smartsync", lambda: call("GET", "http://smartsync/health/live")[0] == 200)
 ALL = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
 
+def put(path, body):
+    status, answer = call("PUT", STORAGE + path, body)
+    assert status == 200, (path, status, answer)
+
 def learn(asset, seen, decisions=(), scanner=None):
     """Two windows: the first only creates the state. Returns the level of the indicator."""
     if decisions:
-        call("PUT", f"{STORAGE}T/{asset}/tuning/decisions.data", {"decisions": decisions})
-    path = f"{STORAGE}T/{asset}/Indicators/Confidence"
+        put(f"T/{asset}/tuning/decisions.data", {"decisions": decisions})
+    path = f"T/{asset}/Indicators/Confidence"
     level = None
     for number in 1, 2:
         window = f"window_1_{number}"
         values = [{"key": "", "value": ALL}, {"key": "x", "value": seen}]
-        call("PUT", f"{path}/{window}/agent/data.data", {"window_logger": [{"key": "url_param#q", "value": values}]})
+        # a parameter that is always learned, to see when the window is done
+        done, others = f"url_param#done{number}", ["10.1.0.1", "10.1.0.2", "10.1.0.3"]
+        put(f"{path}/{window}/agent/data.data", {"window_logger": [
+            {"key": "url_param#q", "value": values},
+            {"key": done, "value": [{"key": "", "value": others}, {"key": "x", "value": others}]}]})
         if scanner:
             keys = [{"key": key, "value": ["x"]} for key in "abc"]
-            call("PUT", f"{STORAGE}T/{asset}/ScannersDetector/{window}/agent/data.data", {"monitor": [{"key": scanner, "value": keys}]})
-        call("POST", "http://smartsync/api/sync", {"assetId": asset, "type": "Indicators/Confidence", "windowId": window})
-        time.sleep(1.5)
-        status, body = call("GET", f"{path}/remote/confidence.data")
-        levels = json.loads(body)["confidence_levels"] if status == 200 else []
-        level = sum(value["value"] for key in levels for value in key["value"] if value["key"] == "x")
+            put(f"T/{asset}/ScannersDetector/{window}/agent/data.data", {"monitor": [{"key": scanner, "value": keys}]})
+        status, answer = call("POST", "http://smartsync/api/sync", {"assetId": asset, "type": "Indicators/Confidence", "windowId": window})
+        assert status == 200, (window, status, answer)
+        def levels():
+            status, body = call("GET", f"{STORAGE}{path}/remote/confidence.data")
+            found = json.loads(body)["confidence_levels"] if status == 200 else []
+            found = {key["key"]: sum(v["value"] for v in key["value"] if v["key"] == "x") for key in found or []}
+            return found if found.get(done, 0) > 0 else None
+        level = wait(f"{asset}, {window}", levels).get("url_param#q", 0)
     return level
 
 benign = [{"decision": "benign", "eventType": "parametername", "eventTitle": "q"}]

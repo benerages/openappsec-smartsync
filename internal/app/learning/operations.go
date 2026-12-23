@@ -270,7 +270,8 @@ func (lc *LearnCore) syncWorker(ctx context.Context, syncHandlers map[models.Syn
 			log.WithContext(ctx).Infof("handle dependency of: %v", ids)
 			err := lc.syncWorker(ctx, dependenciesHandlers)
 			if err != nil {
-				return errors.Wrap(err, "failed to sync dependency")
+				// better to learn without the scanners detector than not at all
+				log.WithContext(ctx).Warnf("going on without a dependency of %v: %v", ids, err)
 			}
 		}
 		err := lc.syncWorkerSingleHandler(ctx, ids, handler)
@@ -333,6 +334,7 @@ func (lc *LearnCore) processData(
 		return false, nil, errors.Wrap(err, "failed to get files list")
 	}
 	log.WithContext(ctx).Infof("merging files: %v", files)
+	merged := 0
 	for _, file := range files {
 		data := handler.NewDataStruct()
 		isFileCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
@@ -350,6 +352,10 @@ func (lc *LearnCore) processData(
 			return false, nil, errors.Wrapf(err, "failed to get file: %v", file)
 		}
 		handler.MergeData(data)
+		merged++
+	}
+	if len(files) > 0 && merged == 0 {
+		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
 
 	state = handler.ProcessData(ctx, state)

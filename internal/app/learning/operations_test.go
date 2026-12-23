@@ -155,6 +155,48 @@ func TestScannerIsNoSource(t *testing.T) {
 	}
 }
 
+func TestBrokenScannerDataDoesNotStopLearning(t *testing.T) {
+	for _, path := range []string{"remote/state.data", "window_1_1/agent/data.data"} {
+		m := &memory{files: map[string]string{
+			state: emptyData,
+			"T/A/Indicators/Confidence/window_1_1/agent/data.data": window(`["1","2","3"]`, `["1","2","3"]`),
+			"T/A/ScannersDetector/" + path:                         "",
+		}}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		if got := level(t, m); got <= 0 {
+			t.Errorf("%v: level %v, nothing is learned", path, got)
+		}
+	}
+}
+
+func TestStateStaysWhenAllFilesAreGone(t *testing.T) {
+	const scanners = "T/A/ScannersDetector/remote/state.data"
+	m := &memory{files: map[string]string{state: "{}", scanners: "{}"}, gone: []string{
+		"T/A/Indicators/Confidence/window_1_1/agent/data.data", "T/A/ScannersDetector/window_1_1/agent/data.data"}}
+	service, _ := NewLearnService(m, noLock{})
+	id := models.SyncID{TenantID: "T", AssetID: "A", Type: models.IndicatorsConfidence, WindowID: "window_1_1"}
+	if err := service.ProcessSyncRequest(context.Background(), id); err == nil {
+		t.Error("no error without any data")
+	}
+	if m.files[state] != "{}" || m.files[scanners] != "{}" {
+		t.Errorf("a state was changed: %v", m.files)
+	}
+}
+
+func TestScannerWindowsStayApart(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	for number, key := range []string{"a", "b"} {
+		id := fmt.Sprintf("window_1_%v", number)
+		m.files["T/A/Indicators/Confidence/"+id+"/agent/data.data"] = window(`["1"]`, `["1"]`)
+		m.files["T/A/ScannersDetector/"+id+"/agent/data.data"] = fmt.Sprintf(
+			`{"monitor":[{"key":"1","value":[{"key":%q,"value":["x"]}]}]}`, key)
+		sync1(t, m, models.IndicatorsConfidence, id)
+	}
+	if got := strings.Count(m.files["T/A/ScannersDetector/remote/state.data"], `"b"`); got != 1 {
+		t.Errorf("the second window is there %v times: %v", got, m.files["T/A/ScannersDetector/remote/state.data"])
+	}
+}
+
 func TestCarryOnGoesToTheNextWindowOfTheAgent(t *testing.T) {
 	for _, syncType := range []models.SyncType{models.IndicatorsConfidence, models.TypesConfidence} {
 		prefix := fmt.Sprintf("T/A/%v/", syncType)

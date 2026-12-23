@@ -2,7 +2,7 @@
 
 ## This fork
 
-`docker build -f build/package/Dockerfile -t openappsec-smartsync .` builds the image (x64). `ghcr.io/benerages/openappsec-smartsync` has the finished one; it replaces `ghcr.io/openappsec/smartsync` without other changes.
+`docker build -f build/package/Dockerfile -t openappsec-smartsync .` builds the image. `ghcr.io/benerages/openappsec-smartsync` has the finished one, for x64; it replaces `ghcr.io/openappsec/smartsync` without other changes.
 
 Changes to upstream:
 
@@ -10,7 +10,7 @@ Changes to upstream:
 - "Benign" for a parameter name has an effect. The local tuning service wrote this type as `parametername`, and upstream only knows `parameterName`.
 - The detection of scanners starts. Upstream waits for a state file that nothing creates, so a scanner counts as an ordinary source. A source that sends the same suspicious pattern to three or more parameters now no longer counts for the learning.
 - Type learning carries data over from the last window of a day to the first of the next. Upstream assumes windows of one hour; the agent uses two hours.
-- Built with current versions of Go and Alpine, and with updated libraries. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
+- Built with current versions of Go and Alpine, and with an updated compression library. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
 - `.github/`: unit tests, a test with the other services, and the image.
 
 ---
@@ -30,7 +30,7 @@ open-appsec smartsync service is in charge of correlating learning data from mul
 
 ### Prequisites
 
-In order to build the service process - golang 1.18 must be deployed on build machine.
+In order to build the service process - golang 1.25 or newer must be deployed on build machine.
 Instructions how to install golang can be found here: https://go.dev/doc/install
 
 (The above is not needed when building the service as a container)

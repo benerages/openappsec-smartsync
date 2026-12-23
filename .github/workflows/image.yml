@@ -32,7 +32,7 @@ jobs:
         # GO-2026-4316 only affects RedirectSlashes of chi 4, which is not used
         run: |
           docker run --rm build sh -c 'go install golang.org/x/vuln/cmd/govulncheck@latest && /go/bin/govulncheck -format openvex ./cmd/server' > vuln.json
-          jq -r '.statements[] | select(.status == "affected") | .vulnerability.name' vuln.json | sort -u | tee found
+          jq -r '(.statements // [])[] | select(.status == "affected") | .vulnerability.name' vuln.json | sort -u | tee found
           ! grep -vx GO-2026-4316 found
       - name: Build
         run: docker build -f build/package/Dockerfile -t image .
