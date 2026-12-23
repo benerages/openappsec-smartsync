@@ -10,6 +10,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork of benerages, see README.md
 
 package handlers
 
@@ -505,7 +506,8 @@ func (c *ConfidenceCalculator) isParamBenign(key string) bool {
 
 func (c *ConfidenceCalculator) isBenignOfType(title string, eventType models.EventTypeEnum) bool {
 	for _, tuneEvent := range c.decisions.Decisions {
-		if tuneEvent.EventType == eventType &&
+		// the local tuning service has written "parametername" up to now
+		if strings.EqualFold(string(tuneEvent.EventType), string(eventType)) &&
 			tuneEvent.EventTitle == title &&
 			tuneEvent.Decision == "benign" {
 			return true

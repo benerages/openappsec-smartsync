@@ -1,3 +1,20 @@
+> **Unofficial fork.** This is a fork of [openappsec/smartsync](https://github.com/openappsec/smartsync), maintained for use with [openappsec-ui](https://github.com/benerages/openappsec-ui) and local management. It is not affiliated with or supported by Check Point. Please report problems with this fork here, not upstream.
+
+## This fork
+
+`docker build -f build/package/Dockerfile -t openappsec-smartsync .` builds the image (x64). `ghcr.io/benerages/openappsec-smartsync` has the finished one; it replaces `ghcr.io/openappsec/smartsync` without other changes.
+
+Changes to upstream:
+
+- A file that has expired between listing and reading, usually the data carried over from the last window, no longer discards the new data of the window. Upstream stops there, so small sites learn more slowly.
+- "Benign" for a parameter name has an effect. The local tuning service wrote this type as `parametername`, and upstream only knows `parameterName`.
+- The detection of scanners starts. Upstream waits for a state file that nothing creates, so a scanner counts as an ordinary source. A source that sends the same suspicious pattern to three or more parameters now no longer counts for the learning.
+- Type learning carries data over from the last window of a day to the first of the next. Upstream assumes windows of one hour; the agent uses two hours.
+- Built with current versions of Go and Alpine, and with updated libraries. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
+- `.github/`: unit tests, a test with the other services, and the image.
+
+---
+
 <div align=center>
 <img src="https://i2-s3-ui-static-content-prod-10.s3.eu-west-1.amazonaws.com/elpis/tree-no-bg-256.png" width="100" height="100"> 
 <h1>openappsec/smartsync</h1>
