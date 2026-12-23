@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	"openappsec.io/errors"
 	"openappsec.io/log"
 	"openappsec.io/smartsync-service/models"
 )
@@ -124,6 +123,7 @@ type confidenceData struct {
 	Version          int                `json:"version,omitempty"`
 	ConfidenceSet    []mapKeyValue      `json:"confidence_set"`
 	ConfidenceLevels []mapKeyValueLevel `json:"confidence_levels"`
+	LastWindow       int                `json:"last_window,omitempty"` // see CarryOnPath; the agent does not read it
 }
 
 func (cd *confidenceData) ShouldRebase() bool {
@@ -238,6 +238,7 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 
 	log.WithContext(ctx).Debugf("confidence calculator state model: %v", stateModel)
 	carryOnData := c.NewDataStruct().(*logger)
+	tooFewSources := map[string]bool{}
 
 	for key, values := range c.md.log {
 		isKeyBenign := c.isParamBenign(key)
@@ -247,13 +248,16 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 		}
 		allSources := values[c.params.NullObject]
 		hasSourcesToFilter := false
-		if c.filterSources != nil {
-			hasSourcesToFilter = c.filterSources.filter(allSources)
+		// a decision "benign", for the parameter or for a source, goes before the detection of scanners
+		filterScanners := c.filterSources != nil && !isKeyBenign
+		if filterScanners {
+			hasSourcesToFilter = c.filterSources.filter(allSources, c.isSourceBenign)
 			c.md.log[key][c.params.NullObject] = allSources
 		}
 		totalSources := c.countSources(ctx, allSources)
 		if totalSources < c.params.MinSources {
 			log.WithContext(ctx).Debugf("not enough sources for key: %v, sources: %v", key, allSources)
+			tooFewSources[key] = true
 			if hasSourcesToFilter {
 				if totalSources == 0 {
 					// all sources on this key were marked suspicious
@@ -263,10 +267,8 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 					if value == c.params.NullObject {
 						continue
 					}
-					if c.filterSources != nil {
-						c.filterSources.filter(sources)
-						c.md.log[key][value] = sources
-					}
+					c.filterSources.filter(sources, c.isSourceBenign)
+					c.md.log[key][value] = sources
 				}
 			}
 			carryOnData.WindowLogger = append(carryOnData.WindowLogger, convertToDataStruct(key, values))
@@ -282,8 +284,8 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 			if _, ok := stateModel.confidenceLevels[key][value]; !ok {
 				stateModel.confidenceLevels[key][value] = 0.0
 			}
-			if c.filterSources != nil && !isKeyBenign {
-				c.filterSources.filter(sources)
+			if filterScanners {
+				c.filterSources.filter(sources, c.isSourceBenign)
 				c.md.log[key][value] = sources
 			}
 
@@ -314,7 +316,8 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 		if _, ok := c.md.log[key]; !ok {
 			continue
 		}
-		if c.isParamBenign(key) {
+		// with too few sources nothing is decided yet, and the same data comes back with the next window
+		if c.isParamBenign(key) || tooFewSources[key] {
 			continue
 		}
 		for value, level := range values {
@@ -324,21 +327,25 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 		}
 	}
 
-	if len(carryOnData.WindowLogger) > 0 {
-		nextWindowID, err := c.getNextWindowID()
+	newState := convertModelToState(stateModel)
+	current, ok := c.windowNumber(c.id.WindowID)
+	if !ok {
+		log.WithContext(ctx).Errorf("failed to carry data on from window: %v", c.id.WindowID)
+		newState.LastWindow = stateStruct.LastWindow
+		return newState
+	}
+	// a late window does not turn back the time
+	newState.LastWindow = max(current, stateStruct.LastWindow)
+	// a late window has used the data that waits for the next one, so that is replaced in any case
+	if len(carryOnData.WindowLogger) > 0 || current <= stateStruct.LastWindow {
+		path := c.carryOnPath(newState.LastWindow + 1)
+		err := c.repo.PostFile(context.Background(), c.id.TenantID, path, c.compressData, carryOnData)
 		if err != nil {
 			log.WithContext(ctx).Errorf("failed to post carry on data, err: %v", err)
 		} else {
-			path := fmt.Sprintf("/%v/%v/%v/%v/msrv/carry-on.data", c.id.TenantID, c.id.AssetID, c.id.Type, nextWindowID)
-			err = c.repo.PostFile(context.Background(), c.id.TenantID, path, c.compressData, carryOnData)
-			if err != nil {
-				log.WithContext(ctx).Errorf("failed to post carry on data, err: %v", err)
-			} else {
-				log.WithContext(ctx).Infof("posted carry on data to: %v", path)
-			}
+			log.WithContext(ctx).Infof("posted carry on data to: %v", path)
 		}
 	}
-	newState := convertModelToState(stateModel)
 	return newState
 }
 
@@ -533,17 +540,42 @@ func (c *ConfidenceCalculator) isSourceBenign(source string) bool {
 	return c.isBenignOfType(source, models.EventTypeSource)
 }
 
-func (c *ConfidenceCalculator) getNextWindowID() (string, error) {
-	idSplit := strings.Split(c.id.WindowID, "_")
+// CarryOnFile is the end of the path of data with too few sources, which waits for the next window with traffic
+const CarryOnFile = "/msrv/carry-on.data"
+
+const maxCarryOnAge = 24 * time.Hour
+
+// CarryOnPath returns where the data is that was carried on to this window, or "" if there cannot be any.
+// The agent does not sync a window without traffic, so it is not always the window before that has written it.
+// The state says which one it was. As both are saved together, no data counts twice.
+func (c *ConfidenceCalculator) CarryOnPath(state models.State) string {
+	current, ok := c.windowNumber(c.id.WindowID)
+	if !ok {
+		return ""
+	}
+	last := state.(*confidenceData).LastWindow
+	if last == 0 { // the state is from a version that did not save it
+		return c.carryOnPath(current)
+	}
+	if current-(last+1) > int(maxCarryOnAge/c.params.Interval) {
+		return ""
+	}
+	return c.carryOnPath(last + 1)
+}
+
+func (c *ConfidenceCalculator) carryOnPath(window int) string {
+	perDay := int(time.Hour * 24 / c.params.Interval)
+	return fmt.Sprintf("/%v/%v/%v/window_%v_%v%v",
+		c.id.TenantID, c.id.AssetID, c.id.Type, window/perDay, window%perDay, CarryOnFile)
+}
+
+// windowNumber counts the windows since 1970, for an ID such as window_<day>_<window of the day>
+func (c *ConfidenceCalculator) windowNumber(windowID string) (int, bool) {
+	idSplit := strings.Split(windowID, "_")
 	if len(idSplit) != 3 {
-		return "", errors.Errorf("failed to generate next window for carry on from: %v", c.id.WindowID)
+		return 0, false
 	}
-	dayIndex, _ := strconv.Atoi(idSplit[1])
-	intervalIndex, _ := strconv.Atoi(idSplit[2])
-	intervalIndex++
-	if int(time.Hour*24/c.params.Interval) <= intervalIndex {
-		dayIndex++
-		intervalIndex = 0
-	}
-	return fmt.Sprintf("window_%v_%v", dayIndex, intervalIndex), nil
+	dayIndex, dayErr := strconv.Atoi(idSplit[1])
+	intervalIndex, intervalErr := strconv.Atoi(idSplit[2])
+	return dayIndex*int(time.Hour*24/c.params.Interval) + intervalIndex, dayErr == nil && intervalErr == nil
 }

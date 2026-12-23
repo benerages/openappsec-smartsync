@@ -8,7 +8,8 @@ Changes to upstream:
 
 - A file that has expired between listing and reading, usually the data carried over from the last window, no longer discards the new data of the window. Upstream stops there, so small sites learn more slowly.
 - "Benign" for a parameter name has an effect. The local tuning service wrote this type as `parametername`, and upstream only knows `parameterName`.
-- The detection of scanners starts. Upstream waits for a state file that nothing creates, so a scanner counts as an ordinary source. A source that sends the same suspicious pattern to three or more parameters now no longer counts for the learning.
+- The detection of scanners starts. Upstream waits for a state file that nothing creates, so a scanner counts as an ordinary source. A source that sends the same suspicious pattern to three or more parameters now no longer counts for the learning, unless the source or the parameter is marked "Benign".
+- Data with too few sources waits for up to 24 hours. Upstream only looks at it in the very next window of two hours, so a site without any traffic in one window, for example at night, starts again from zero. While it waits, the level of what is already learned for this parameter does not go down. This needs [our storage image](https://github.com/benerages/openappsec-smartsync-shared-files) from 1.1.38-2 on, which keeps this data long enough.
 - Type learning carries data over from the last window of a day to the first of the next. Upstream assumes windows of one hour; the agent uses two hours.
 - Built with current versions of Go and Alpine, and with an updated compression library. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
 - `.github/`: unit tests, a test with the other services, and the image.

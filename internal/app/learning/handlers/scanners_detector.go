@@ -157,10 +157,11 @@ func (s *ScannersDetectorHandler) GetDependencies() map[models.SyncID]models.Syn
 	return nil
 }
 
-func (s *ScannersDetectorHandler) filter(allSources map[string]bool) bool {
+// filter removes the scanners from the sources, except those to keep
+func (s *ScannersDetectorHandler) filter(allSources map[string]bool, keep func(source string) bool) bool {
 	hasFilter := false
 	for source := range s.sourcesToFilter {
-		if _, ok := allSources[source]; ok {
+		if _, ok := allSources[source]; ok && !keep(source) {
 			hasFilter = true
 			delete(allSources, source)
 		}

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"openappsec.io/log"
@@ -323,6 +324,33 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 	return nil
 }
 
+// carrier is a handler that carries data with too few sources on to a later window
+type carrier interface {
+	CarryOnPath(state models.State) string
+}
+
+// mergeCarryOn merges the data that an earlier window has carried on, and returns whether it was compressed
+func (lc *LearnCore) mergeCarryOn(ctx context.Context, ids models.SyncID, handler models.SyncHandler, path string) bool {
+	if path == "" {
+		return false
+	}
+	data := handler.NewDataStruct()
+	isCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, path, data)
+	if errors.IsClass(err, errors.ClassNotFound) {
+		return false
+	}
+	if err != nil {
+		log.WithContext(ctx).Warnf("going on without the data carried on, failed to get %v: %v", path, err)
+		return false
+	}
+	log.WithContext(ctx).Infof("merging the data carried on: %v", path)
+	if isCompressed {
+		handler.SetCompressionEnabled()
+	}
+	handler.MergeData(data)
+	return isCompressed
+}
+
 func (lc *LearnCore) processData(
 	ctx context.Context,
 	ids models.SyncID,
@@ -334,8 +362,12 @@ func (lc *LearnCore) processData(
 		return false, nil, errors.Wrap(err, "failed to get files list")
 	}
 	log.WithContext(ctx).Infof("merging files: %v", files)
+	carrying, isCarrier := handler.(carrier)
 	merged := 0
 	for _, file := range files {
+		if isCarrier && strings.HasSuffix(file, handlers.CarryOnFile) {
+			continue // see mergeCarryOn
+		}
 		data := handler.NewDataStruct()
 		isFileCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
 		if isFileCompressed {
@@ -354,8 +386,11 @@ func (lc *LearnCore) processData(
 		handler.MergeData(data)
 		merged++
 	}
-	if len(files) > 0 && merged == 0 {
+	if merged == 0 && (isCarrier || len(files) > 0) {
 		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
+	}
+	if isCarrier && lc.mergeCarryOn(ctx, ids, handler, carrying.CarryOnPath(state)) {
+		isCompressEnable = true
 	}
 
 	state = handler.ProcessData(ctx, state)
