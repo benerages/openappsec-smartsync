@@ -50,10 +50,7 @@ func (m *memory) PostFile(_ context.Context, _ string, path string, _ bool, data
 func (m *memory) GetFilesList(_ context.Context, id models.SyncID) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prefix := fmt.Sprintf("%v/%v/%v/", id.TenantID, id.AssetID, id.Type)
-	if id.WindowID != "" {
-		prefix += id.WindowID + "/"
-	}
+	prefix := fmt.Sprintf("%v/%v/%v/%v/", id.TenantID, id.AssetID, id.Type, id.WindowID)
 	var list []string
 	for _, path := range m.gone {
 		if strings.HasPrefix(path, prefix) {
@@ -120,7 +117,7 @@ func TestMissingFileDoesNotLoseTheWindow(t *testing.T) {
 	m := &memory{files: map[string]string{
 		state: emptyData,
 		"T/A/Indicators/Confidence/window_1_1/agent/data.data": window(`["1","2","3"]`, `["1","2","3"]`),
-	}, gone: []string{"T/A/Indicators/Confidence/window_1_1/msrv/carry-on.data"}}
+	}, gone: []string{"T/A/Indicators/Confidence/window_1_1/agent2/data.data"}}
 	sync1(t, m, models.IndicatorsConfidence, "window_1_1")
 	if got := level(t, m); got <= 0 {
 		t.Errorf("level %v, the data of the agent is lost", got)
@@ -275,18 +272,84 @@ func TestWindowsWithoutTraffic(t *testing.T) {
 	}
 }
 
-func TestUsedDataIsNotFoundAgain(t *testing.T) {
+// learnWindows processes these windows of one source or more each, and returns the level
+func learnWindows(t *testing.T, m *memory, windows ...string) float64 {
+	t.Helper()
+	for _, next := range windows {
+		id, sources, _ := strings.Cut(next, ":")
+		list := `["` + strings.ReplaceAll(sources, ",", `","`) + `"]`
+		m.files["T/A/Indicators/Confidence/window_"+id+"/agent/data.data"] = window(list, list)
+		sync1(t, m, models.IndicatorsConfidence, "window_"+id)
+	}
+	return level(t, m)
+}
+
+func TestCarriedDataCountsOnce(t *testing.T) {
+	carryOn := func(id string) string { return "T/A/Indicators/Confidence/window_" + id + "/msrv/carry-on.data" }
+	start := func() *memory { return &memory{files: map[string]string{state: emptyData}} }
+
+	if got := learnWindows(t, start(), "1_1:1,2", "1_2:3", "1_4:4"); got != 25 {
+		t.Errorf("after it was used: level %v instead of 25", got)
+	}
+	// window 2 comes after window 3, which has used the data already
+	if got := learnWindows(t, start(), "1_1:1,2", "1_3:3", "1_2:4"); got != 25 {
+		t.Errorf("late window: level %v instead of 25", got)
+	}
+	// the data of a late window is not lost
+	if got := learnWindows(t, start(), "1_3:1", "1_1:2", "1_4:3"); got != 25 {
+		t.Errorf("data of a late window: level %v instead of 25", got)
+	}
+	// version 1.1.38-1 has used the data for window 2, and does not say so
+	m := start()
+	m.files[carryOn("1_2")] = window(`["1","2"]`, `["1","2"]`)
+	if got := learnWindows(t, m, "1_3:3"); got != 0 {
+		t.Errorf("after the update: level %v instead of 0", got)
+	}
+	// but the data for the first window after the update counts
+	m = start()
+	m.files[carryOn("1_3")] = window(`["1","2"]`, `["1","2"]`)
+	if got := learnWindows(t, m, "1_3:3"); got != 25 {
+		t.Errorf("first window after the update: level %v instead of 25", got)
+	}
+}
+
+func TestWaitingDoesNotLowerTheLevel(t *testing.T) {
 	m := &memory{files: map[string]string{state: emptyData}}
-	for _, id := range []string{"1", "2", "4"} { // the threshold is reached in window 2; window 4 has a single source
-		sources := `["3"]`
-		if id == "1" {
-			sources = `["1","2"]`
-		}
-		m.files["T/A/Indicators/Confidence/window_1_"+id+"/agent/data.data"] = window(sources, sources)
-		sync1(t, m, models.IndicatorsConfidence, "window_1_"+id)
+	learnWindows(t, m, "1_1:1,2,3")
+	for _, id := range []string{"1_2", "1_3", "1_4"} { // one source with something else, which waits
+		m.files["T/A/Indicators/Confidence/window_"+id+"/agent/data.data"] =
+			`{"window_logger":[{"key":"url_param#q","value":[{"key":"","value":["1"]},{"key":"y","value":["1"]}]}]}`
+		sync1(t, m, models.IndicatorsConfidence, "window_"+id)
 	}
 	if got := level(t, m); got != 25 {
-		t.Errorf("level %v instead of 25, the data of window 1 counts twice", got)
+		t.Errorf("level %v instead of 25", got)
+	}
+}
+
+func TestSyncWithoutDataChangesNothing(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	learnWindows(t, m, "1_1:1,2")
+	before := m.files[state]
+	service, _ := NewLearnService(m, noLock{})
+	id := models.SyncID{TenantID: "T", AssetID: "A", Type: models.IndicatorsConfidence, WindowID: "window_1_2"}
+	_ = service.ProcessSyncRequest(context.Background(), id)
+	if after := m.files[state]; after != before {
+		t.Errorf("changed: %v", after)
+	}
+	if got := learnWindows(t, m, "1_3:3"); got != 25 {
+		t.Errorf("level %v instead of 25", got)
+	}
+}
+
+func TestScannersOnBenignParameterWait(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData,
+		"T/A/tuning/decisions.data": `{"decisions":[{"decision":"benign","eventType":"parameterName","eventTitle":"q"}]}`}}
+	for number := 1; number <= 3; number++ {
+		m.files[fmt.Sprintf("T/A/ScannersDetector/window_1_%v/agent/data.data", number)] = fmt.Sprintf(`{"monitor":[{"key":"%v","value":[
+			{"key":"a","value":["x"]},{"key":"b","value":["x"]},{"key":"c","value":["x"]}]}]}`, number)
+	}
+	if got := learnWindows(t, m, "1_1:1", "1_2:2", "1_3:3"); got <= 0 {
+		t.Errorf("level %v, a scanner is left out", got)
 	}
 }
 

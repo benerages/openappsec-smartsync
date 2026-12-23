@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"openappsec.io/log"
@@ -325,33 +326,24 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 
 // carrier is a handler that carries data with too few sources on to a later window
 type carrier interface {
-	FindCarryOn(files []string) string
+	CarryOnPath(state models.State) string
 }
 
-// mergeMissedCarryOn merges the data carried on to an earlier window in which nothing was processed
-func (lc *LearnCore) mergeMissedCarryOn(ctx context.Context, ids models.SyncID, handler models.SyncHandler, windowFiles []string) bool {
-	c, ok := handler.(carrier)
-	if !ok || c.FindCarryOn(windowFiles) != "" {
-		return false
-	}
-	allWindows := ids
-	allWindows.WindowID = ""
-	files, err := lc.repo.GetFilesList(ctx, allWindows)
-	if err != nil {
-		log.WithContext(ctx).Warnf("going on without data of earlier windows, failed to get files list: %v", err)
-		return false
-	}
-	file := c.FindCarryOn(files)
-	if file == "" {
+// mergeCarryOn merges the data that an earlier window has carried on, and returns whether it was compressed
+func (lc *LearnCore) mergeCarryOn(ctx context.Context, ids models.SyncID, handler models.SyncHandler, path string) bool {
+	if path == "" {
 		return false
 	}
 	data := handler.NewDataStruct()
-	isCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
-	if err != nil {
-		log.WithContext(ctx).Warnf("going on without data of earlier windows, failed to get %v: %v", file, err)
+	isCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, path, data)
+	if errors.IsClass(err, errors.ClassNotFound) {
 		return false
 	}
-	log.WithContext(ctx).Infof("merging data of an earlier window: %v", file)
+	if err != nil {
+		log.WithContext(ctx).Warnf("going on without the data carried on, failed to get %v: %v", path, err)
+		return false
+	}
+	log.WithContext(ctx).Infof("merging the data carried on: %v", path)
 	if isCompressed {
 		handler.SetCompressionEnabled()
 	}
@@ -370,8 +362,12 @@ func (lc *LearnCore) processData(
 		return false, nil, errors.Wrap(err, "failed to get files list")
 	}
 	log.WithContext(ctx).Infof("merging files: %v", files)
+	carrying, isCarrier := handler.(carrier)
 	merged := 0
 	for _, file := range files {
+		if isCarrier && strings.HasSuffix(file, handlers.CarryOnFile) {
+			continue // see mergeCarryOn
+		}
 		data := handler.NewDataStruct()
 		isFileCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
 		if isFileCompressed {
@@ -390,10 +386,10 @@ func (lc *LearnCore) processData(
 		handler.MergeData(data)
 		merged++
 	}
-	if len(files) > 0 && merged == 0 {
+	if merged == 0 && (isCarrier || len(files) > 0) {
 		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
-	if lc.mergeMissedCarryOn(ctx, ids, handler, files) {
+	if isCarrier && lc.mergeCarryOn(ctx, ids, handler, carrying.CarryOnPath(state)) {
 		isCompressEnable = true
 	}
 
