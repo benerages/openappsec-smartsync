@@ -237,6 +237,7 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	stateModel := convertStateToModel(stateStruct)
 
 	log.WithContext(ctx).Debugf("confidence calculator state model: %v", stateModel)
+	c.forgetNeverLearned(ctx, stateModel)
 	carryOnData := c.NewDataStruct().(*logger)
 	tooFewSources := map[string]bool{}
 
@@ -347,6 +348,32 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 		}
 	}
 	return newState
+}
+
+// forgetNeverLearned removes the paths that are never learned from the new data and from what was learned before.
+// A decision "benign" for the path goes first.
+func (c *ConfidenceCalculator) forgetNeverLearned(ctx context.Context, stateModel confidenceDataMaps) {
+	if learnAllPaths() {
+		return
+	}
+	forget := func(key string) bool { return isNeverLearned(key) && !c.isParamBenign(key) }
+	for key := range c.md.log {
+		if forget(key) {
+			log.WithContext(ctx).Debugf("never learned: %v", key)
+			delete(c.md.log, key)
+		}
+	}
+	for key := range stateModel.confidenceLevels {
+		if forget(key) {
+			log.WithContext(ctx).Infof("removed what was learned for: %v", key)
+			delete(stateModel.confidenceLevels, key)
+		}
+	}
+	for key := range stateModel.confidenceSet {
+		if forget(key) {
+			delete(stateModel.confidenceSet, key)
+		}
+	}
 }
 
 func convertModelToState(model confidenceDataMaps) *confidenceData {

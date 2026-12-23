@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -391,6 +393,100 @@ func TestCarryOnGoesToTheNextWindowOfTheAgent(t *testing.T) {
 		sync1(t, m, syncType, "window_1_11")
 		if _, ok := m.files[prefix+"window_2_0/msrv/carry-on.data"]; !ok {
 			t.Errorf("%v: no data for window_2_0: %v", syncType, m.files)
+		}
+	}
+}
+
+func TestNeverLearnedPaths(t *testing.T) {
+	const never, learned = false, true
+	run := func(key, decisions, before string) string {
+		m := &memory{files: map[string]string{
+			state: before,
+			"T/A/Indicators/Confidence/window_1_1/agent/data.data": strings.Replace(
+				window(`["1","2","3"]`, `["1","2","3"]`), `"url_param#q"`, strconv.Quote(key), 1),
+			"T/A/tuning/decisions.data": `{"decisions":[` + decisions + `]}`,
+		}}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		return m.files[state]
+	}
+	for key, want := range map[string]bool{
+		"url#/.env":            never,
+		"url#/.env.production": never,
+		"url#/.git/config":     never,
+		"url#/.git/logs/HEAD":  never,
+		"url#/.ssh/id_rsa":     never,
+		"url#/.svn":            never,
+		"body#/.env":           never,
+		"url#/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php": never,
+		// other ways to write the same path
+		"url#//.env":            never,
+		"url#/%2eenv":           never,
+		"url#/.%65nv":           never,
+		"url#/.ENV":             never,
+		"url#/a/../.git/config": never,
+		"url#/%252eenv":         never,
+		"url#/%2essh/100%":      never,
+		`url#/.git\config`:      never,
+		"url#/..;/.env":         never,
+		"url#/.env;a=1":         never,
+		"body#/.env.#base64":    never,
+		"url#/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php/x": never,
+
+		"url#/":                               learned,
+		"url#/.environment":                   learned,
+		"url#/.env.example":                   learned,
+		"url#/.git/HEAD":                      learned,
+		"url#/.git/info/refs":                 learned,
+		"url#/.sshkeys":                       learned,
+		"url#/.ssh/../login":                  learned,
+		"url#/login;/.env/x":                  learned,
+		"url#/.well-known/openid":             learned,
+		"url#/user/project/src/branch/x/.env": learned,
+		"url#/user/project.git/config":        learned,
+		"url#/wp-config.php":                  learned,
+		"url#/wp-login.php":                   learned,
+		"url#/%zz":                            learned,
+		"url_param#/.env":                     learned,
+		"url_param#.env":                      learned,
+		"header#x":                            learned,
+	} {
+		if got := strings.Contains(run(key, "", emptyData), `"x"`); got != want {
+			t.Errorf("%v: learned %v instead of %v", key, got, want)
+		}
+	}
+
+	// what was learned before is removed, also if the window has nothing about it, and the rest stays
+	const before = `{"version":1,
+		"confidence_set":[{"key":"url#/.env","value":{"first":["set1"],"second":0}},{"key":"url#/a","value":{"first":["set2"],"second":0}}],
+		"confidence_levels":[{"key":"url#/.git/config","value":[{"key":"level1","value":81}]},{"key":"url#/a","value":[{"key":"level2","value":81}]}]}`
+	check := func(name, after string, want ...string) {
+		t.Helper()
+		for _, value := range []string{"x", "set1", "set2", "level1", "level2"} {
+			if got := strings.Contains(after, strconv.Quote(value)); got != slices.Contains(want, value) {
+				t.Errorf("%v: %v is there: %v", name, value, got)
+			}
+		}
+	}
+	check("another key", run("url_param#q", "", before), "x", "set2", "level2")
+	check("a path of the list", run("url#/.env", "", before), "set2", "level2")
+	check("benign", run("url#/.env", `{"decision":"benign","eventType":"parameterName","eventTitle":"/.env"}`, before),
+		"x", "set1", "set2", "level2")
+	t.Setenv("LEARN_ALL_PATHS", "true")
+	check("turned off", run("url#/.env", "", before), "x", "set1", "set2", "level1", "level2")
+}
+
+func TestNeverLearnedPathsDoNotWait(t *testing.T) {
+	for _, syncType := range []models.SyncType{models.IndicatorsConfidence, models.TypesConfidence} {
+		dir := fmt.Sprintf("T/A/%v/", syncType)
+		one := strings.Replace(window(`["1"]`, `["1"]`), "url_param#q", "body#/.env", 1)
+		m := &memory{files: map[string]string{
+			dir + "remote/confidence.data":        `{"version":1,"last_window":13}`,
+			dir + "window_1_2/agent/data.data":    one,
+			dir + "window_1_2/msrv/carry-on.data": one, // of a version before the list
+		}}
+		sync1(t, m, syncType, "window_1_2")
+		if data, ok := m.files[dir+"window_1_3/msrv/carry-on.data"]; ok {
+			t.Errorf("%v: carried on: %v", syncType, data)
 		}
 	}
 }

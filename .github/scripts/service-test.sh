@@ -49,7 +49,7 @@ def put(path, body):
     status, answer = call("PUT", STORAGE + path, body)
     assert status == 200, (path, status, answer)
 
-def learn(asset, windows, decisions=(), scanners=(), every=ALL):
+def learn(asset, windows, decisions=(), scanners=(), every=ALL, name="url_param#q"):
     """The sources that send the indicator in each window, or None for a window without traffic. Returns its level."""
     if decisions:
         put(f"T/{asset}/tuning/decisions.data", {"decisions": decisions})
@@ -63,7 +63,7 @@ def learn(asset, windows, decisions=(), scanners=(), every=ALL):
         # a parameter that is always learned, to see when the window is done
         done, others = f"url_param#done{number}", ["10.1.0.1", "10.1.0.2", "10.1.0.3"]
         put(f"{path}/{window}/agent/data.data", {"window_logger": [
-            {"key": "url_param#q", "value": values},
+            {"key": name, "value": values},
             {"key": done, "value": [{"key": "", "value": others}, {"key": "x", "value": others}]}]})
         if scanners:
             keys = [{"key": key, "value": ["x"]} for key in "abc"]
@@ -75,7 +75,7 @@ def learn(asset, windows, decisions=(), scanners=(), every=ALL):
             found = json.loads(body)["confidence_levels"] if status == 200 else []
             found = {key["key"]: sum(v["value"] for v in key["value"] if v["key"] == "x") for key in found or []}
             return found if found.get(done, 0) > 0 else None
-        level = wait(f"{asset}, {window}", levels).get("url_param#q", 0)
+        level = wait(f"{asset}, {window}", levels).get(name, 0)
     return level
 
 ONE = ALL[:1]
@@ -91,6 +91,8 @@ results = {
     "one scanner, a benign source": (learn("scanner-source", [ONE] * 2, benign_sources[:1], ONE, None) > 0, True),
     "one new source in each window, one window without traffic":
         (learn("quiet", [ALL[:1], ALL[1:2], None, ALL[2:]], every=None) > 0, True),
+    "a path that is never learned": (learn("never", [ALL] * 2, name="url#/.git/config") > 0, False),
+    "a similar path of a service": (learn("similar", [ALL] * 2, name="url#/user/project/.git/config") > 0, True),
 }
 wrong = [f"{name}: learned {got}" for name, (got, want) in results.items() if got != want]
 print("\n".join(wrong) or "as expected")
