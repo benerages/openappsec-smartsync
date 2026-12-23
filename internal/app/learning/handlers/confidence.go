@@ -70,6 +70,7 @@ type ConfidenceCalculator struct {
 	repo          Repository
 	id            models.SyncID
 	compressData  bool
+	carriedOn     *logger
 }
 
 type mapToSet struct {
@@ -84,6 +85,9 @@ type mapToMapToSet struct {
 
 type logger struct {
 	WindowLogger []mapToMapToSet `json:"window_logger"`
+	// Older is only used for data that is carried on: key -> value -> source -> the last window with it.
+	// What is not in there is from the window that has carried the data on.
+	Older lastWindows `json:"older,omitempty"`
 }
 
 type confidenceMergedData struct {
@@ -237,20 +241,27 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	stateModel := convertStateToModel(stateStruct)
 
 	log.WithContext(ctx).Debugf("confidence calculator state model: %v", stateModel)
+	lastSeen := c.mergeCarriedOn(ctx, stateStruct)
 	c.forgetNeverLearned(ctx, stateModel)
 	carryOnData := c.NewDataStruct().(*logger)
 	tooFewSources := map[string]bool{}
 
 	for key, values := range c.md.log {
 		isKeyBenign := c.isParamBenign(key)
+		// a decision "benign", for the parameter or for a source, goes before the detection of scanners
+		filterScanners := c.filterSources != nil && !isKeyBenign
 		if len(values) == 1 {
 			log.WithContext(ctx).Debugf("nothing to process key: %v", key)
+			for _, sources := range values {
+				if filterScanners {
+					c.filterSources.filter(sources, c.isSourceBenign)
+				}
+				tooFewSources[key] = c.countSources(ctx, sources) < c.params.MinSources
+			}
 			continue
 		}
 		allSources := values[c.params.NullObject]
 		hasSourcesToFilter := false
-		// a decision "benign", for the parameter or for a source, goes before the detection of scanners
-		filterScanners := c.filterSources != nil && !isKeyBenign
 		if filterScanners {
 			hasSourcesToFilter = c.filterSources.filter(allSources, c.isSourceBenign)
 			c.md.log[key][c.params.NullObject] = allSources
@@ -301,7 +312,9 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 				key, value, confidenceDelta, sources, totalSources,
 			)
 
-			stateModel.confidenceLevels[key][value] += confidenceDelta
+			// scanners lower the level; below 0 it would take ordinary users ever longer to make up for that
+			level := max(0, stateModel.confidenceLevels[key][value])
+			stateModel.confidenceLevels[key][value] = max(0, level+confidenceDelta)
 			if stateModel.confidenceLevels[key][value] >= 100.0 {
 				if _, ok := stateModel.confidenceSet[key]; !ok {
 					stateModel.confidenceSet[key] = map[string]bool{value: true}
@@ -337,8 +350,12 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	}
 	// a late window does not turn back the time
 	newState.LastWindow = max(current, stateStruct.LastWindow)
+	if c.isTooOld(current, newState.LastWindow) {
+		return newState // its data does not wait any more, and it has not used what waits for the next one
+	}
 	// a late window has used the data that waits for the next one, so that is replaced in any case
 	if len(carryOnData.WindowLogger) > 0 || current <= stateStruct.LastWindow {
+		carryOnData.Older = olderThan(newState.LastWindow, carryOnData.WindowLogger, lastSeen, current)
 		path := c.carryOnPath(newState.LastWindow + 1)
 		err := c.repo.PostFile(context.Background(), c.id.TenantID, path, c.compressData, carryOnData)
 		if err != nil {
@@ -572,6 +589,89 @@ const CarryOnFile = "/msrv/carry-on.data"
 
 const maxCarryOnAge = 24 * time.Hour
 
+// SetCarriedOn sets the data from CarryOnPath, which ProcessData merges
+func (c *ConfidenceCalculator) SetCarriedOn(data interface{}) {
+	c.carriedOn = data.(*logger)
+}
+
+// lastWindows is key -> value -> source -> the last window with it
+type lastWindows map[string]map[string]map[string]int
+
+func (l lastWindows) set(key, value, source string, window int) {
+	if _, ok := l[key]; !ok {
+		l[key] = map[string]map[string]int{}
+	}
+	if _, ok := l[key][value]; !ok {
+		l[key][value] = map[string]int{}
+	}
+	l[key][value][source] = window
+}
+
+// mergeCarriedOn merges the data carried on, except what is too old by now, and returns from which windows it is
+func (c *ConfidenceCalculator) mergeCarriedOn(ctx context.Context, state *confidenceData) lastWindows {
+	lastSeen := lastWindows{}
+	current, ok := c.windowNumber(c.id.WindowID)
+	if c.carriedOn == nil || !ok {
+		return lastSeen
+	}
+	carriedFrom := state.LastWindow
+	if carriedFrom == 0 { // see CarryOnPath
+		carriedFrom = current - 1
+	}
+	tooOld := 0
+	for _, key := range c.carriedOn.WindowLogger {
+		for _, value := range key.Value {
+			for _, source := range value.Value {
+				window, ok := c.carriedOn.Older[key.Key][value.Key][source]
+				if !ok {
+					window = carriedFrom
+				}
+				if c.isTooOld(window, max(current, carriedFrom)) {
+					tooOld++
+					continue
+				}
+				if c.md.log[key.Key][value.Key][source] {
+					window = max(window, current)
+				}
+				if _, ok := c.md.log[key.Key]; !ok {
+					c.md.log[key.Key] = map[string]map[string]bool{}
+				}
+				if _, ok := c.md.log[key.Key][value.Key]; !ok {
+					c.md.log[key.Key][value.Key] = map[string]bool{}
+				}
+				c.md.log[key.Key][value.Key][source] = true
+				lastSeen.set(key.Key, value.Key, source, window)
+			}
+		}
+	}
+	log.WithContext(ctx).Debugf("merged the data carried on, %v sources were too old", tooOld)
+	return lastSeen
+}
+
+// olderThan returns what of this data was last seen before the window; without an entry in lastSeen it is from current
+func olderThan(window int, data []mapToMapToSet, lastSeen lastWindows, current int) lastWindows {
+	older := lastWindows{}
+	for _, key := range data {
+		for _, value := range key.Value {
+			for _, source := range value.Value {
+				seen, ok := lastSeen[key.Key][value.Key][source]
+				if !ok {
+					seen = current
+				}
+				if seen < window {
+					older.set(key.Key, value.Key, source, seen)
+				}
+			}
+		}
+	}
+	return older
+}
+
+// isTooOld returns whether more than maxCarryOnAge lies between the end of a window and the start of a later one
+func (c *ConfidenceCalculator) isTooOld(window, later int) bool {
+	return later-(window+1) > int(maxCarryOnAge/c.params.Interval)
+}
+
 // CarryOnPath returns where the data is that was carried on to this window, or "" if there cannot be any.
 // The agent does not sync a window without traffic, so it is not always the window before that has written it.
 // The state says which one it was. As both are saved together, no data counts twice.
@@ -584,7 +684,7 @@ func (c *ConfidenceCalculator) CarryOnPath(state models.State) string {
 	if last == 0 { // the state is from a version that did not save it
 		return c.carryOnPath(current)
 	}
-	if current-(last+1) > int(maxCarryOnAge/c.params.Interval) {
+	if c.isTooOld(last, current) || c.isTooOld(current, last) {
 		return ""
 	}
 	return c.carryOnPath(last + 1)

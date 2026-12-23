@@ -80,6 +80,8 @@ def learn(asset, windows, decisions=(), scanners=(), every=ALL, name="url_param#
 
 ONE = ALL[:1]
 benign = [{"decision": "benign", "eventType": "parametername", "eventTitle": "q"}]
+for number, damaged in enumerate(["damaged", {"LastMonitors": [7]}]):
+    put(f"T/damaged{number}/ScannersDetector/remote/state.data", damaged)
 benign_sources = [{"decision": "benign", "eventType": "source", "eventTitle": source} for source in ALL]
 results = {
     "three sources": (learn("three", [ALL] * 2) > 0, True),
@@ -91,6 +93,11 @@ results = {
     "one scanner, a benign source": (learn("scanner-source", [ONE] * 2, benign_sources[:1], ONE, None) > 0, True),
     "one new source in each window, one window without traffic":
         (learn("quiet", [ALL[:1], ALL[1:2], None, ALL[2:]], every=None) > 0, True),
+    "a scanner, damaged state of the scanners detector": (learn("damaged0", [ALL] * 2, scanners=ONE) > 0, False),
+    "the same with other damage": (learn("damaged1", [ALL] * 2, scanners=ONE) > 0, False),
+    "one new source on each of three days":
+        (learn("days", [ALL[:1], *[None] * 12, ALL[1:2], *[None] * 12, ALL[2:]], every=None) > 0, False),
+    "a scanner does not take the level below zero": (learn("negative", [ONE] * 3, scanners=ONE, every=[*ALL, "10.0.0.4"]), 0),
     "a path that is never learned": (learn("never", [ALL] * 2, name="url#/.git/config") > 0, False),
     "a similar path of a service": (learn("similar", [ALL] * 2, name="url#/user/project/.git/config") > 0, True),
 }

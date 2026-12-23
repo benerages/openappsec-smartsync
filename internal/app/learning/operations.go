@@ -152,7 +152,8 @@ func (lc *LearnCore) handleCentralDataType(ctx context.Context, ids models.SyncI
 			for depIds, depHandler := range dependencyHandler {
 				err := lc.invokeHandler(ctx, depHandler, isCompressEnable, depIds, centralDataCollector, ids)
 				if err != nil {
-					return err
+					// better to learn without the scanners detector than not at all
+					log.WithContext(ctx).Warnf("going on without a dependency of %v: %v", idsH, err)
 				}
 			}
 		}
@@ -181,6 +182,11 @@ func (lc *LearnCore) invokeHandler(
 	if err != nil {
 		return errors.Wrapf(err, "failed to get state for handler: %v", idsH)
 	}
+	isCarriedCompressed, err := lc.getCarriedOn(ctx, idsH, handler, state)
+	if err != nil {
+		return err
+	}
+	isCompressEnable = isCompressEnable || isCarriedCompressed
 	// process data from central data collector
 	log.WithContext(ctx).Infof("processing centralized data for %+v", idsH)
 
@@ -195,11 +201,24 @@ func (lc *LearnCore) invokeHandler(
 	return nil
 }
 
+// startsAgain returns whether an empty state replaces a damaged one. Without that it would stay damaged for ever.
+// Only the state of the scanners detector is replaced: it covers a few windows, all others are the result of the learning.
+func startsAgain(ctx context.Context, ids models.SyncID, state models.State, err error) bool {
+	if !errors.IsClass(err, errors.ClassBadInput) || state.GetOriginalPath(ids) != "" {
+		return false
+	}
+	log.WithContext(ctx).Warnf("the state of %+v is damaged, starting with an empty one: %v", ids, err)
+	return true
+}
+
 func (lc *LearnCore) getState(ctx context.Context, ids models.SyncID, handler models.SyncHandler) (models.State, string, error) {
 	log.WithContext(ctx).Infof("getting state for: %+v", ids)
 	state := handler.NewState()
 	statePath := state.GetFilePath(ids)
 	_, err := lc.repo.GetFile(ctx, ids.TenantID, statePath, state)
+	if startsAgain(ctx, ids, state, err) {
+		state, err = handler.NewState(), nil
+	}
 	if err != nil {
 		if !errors.IsClass(err, errors.ClassNotFound) {
 			return nil, "", errors.Wrapf(err, "failed to get state from: %v", statePath)
@@ -285,10 +304,12 @@ func (lc *LearnCore) syncWorker(ctx context.Context, syncHandlers map[models.Syn
 
 func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.SyncID, handler models.SyncHandler) error {
 	log.WithContext(ctx).Debugf("running sync worker for: %+v", ids)
-	isCompressEnable := false
 	state := handler.NewState()
 	statePath := state.GetFilePath(ids)
 	_, err := lc.repo.GetFile(ctx, ids.TenantID, statePath, state)
+	if startsAgain(ctx, ids, state, err) {
+		state, err = handler.NewState(), nil
+	}
 	if err != nil {
 		if !errors.IsClass(err, errors.ClassNotFound) {
 			return errors.Wrapf(err, "failed to get state from: %v", statePath)
@@ -313,11 +334,15 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 			state = rebasedState
 		}
 	}
-	isCompressEnable, state, err = lc.processData(ctx, ids, handler, state)
+	isCompressEnable, newState, err := lc.processData(ctx, ids, handler, state)
 	if err != nil {
+		if detector, ok := handler.(*handlers.ScannersDetectorHandler); ok {
+			// the new data is missing, but the scanners of the last windows are still known
+			detector.FindScanners(ctx, state)
+		}
 		return err
 	}
-	err = lc.repo.PostFile(ctx, ids.TenantID, statePath, isCompressEnable, state)
+	err = lc.repo.PostFile(ctx, ids.TenantID, statePath, isCompressEnable, newState)
 	if err != nil {
 		return errors.Wrapf(err, "failed to post new state to: %v", statePath)
 	}
@@ -327,28 +352,42 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 // carrier is a handler that carries data with too few sources on to a later window
 type carrier interface {
 	CarryOnPath(state models.State) string
+	SetCarriedOn(data interface{})
 }
 
-// mergeCarryOn merges the data that an earlier window has carried on, and returns whether it was compressed
-func (lc *LearnCore) mergeCarryOn(ctx context.Context, ids models.SyncID, handler models.SyncHandler, path string) bool {
+// getCarriedOn gives the handler the data that an earlier window has carried on, and returns whether it was compressed
+func (lc *LearnCore) getCarriedOn(
+	ctx context.Context,
+	ids models.SyncID,
+	handler models.SyncHandler,
+	state models.State) (bool, error) {
+	carrying, ok := handler.(carrier)
+	if !ok {
+		return false, nil
+	}
+	path := carrying.CarryOnPath(state)
 	if path == "" {
-		return false
+		return false, nil
 	}
 	data := handler.NewDataStruct()
 	isCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, path, data)
 	if errors.IsClass(err, errors.ClassNotFound) {
-		return false
+		return false, nil
+	}
+	if errors.IsClass(err, errors.ClassBadInput) {
+		log.WithContext(ctx).Warnf("going on without the data carried on, %v is damaged: %v", path, err)
+		return false, nil
 	}
 	if err != nil {
-		log.WithContext(ctx).Warnf("going on without the data carried on, failed to get %v: %v", path, err)
-		return false
+		// it may be the data of a whole day; the state would say that it was used
+		return false, errors.Wrapf(err, "failed to get the data carried on: %v", path)
 	}
-	log.WithContext(ctx).Infof("merging the data carried on: %v", path)
+	log.WithContext(ctx).Infof("got the data carried on: %v", path)
 	if isCompressed {
 		handler.SetCompressionEnabled()
 	}
-	handler.MergeData(data)
-	return isCompressed
+	carrying.SetCarriedOn(data)
+	return isCompressed, nil
 }
 
 func (lc *LearnCore) processData(
@@ -362,11 +401,11 @@ func (lc *LearnCore) processData(
 		return false, nil, errors.Wrap(err, "failed to get files list")
 	}
 	log.WithContext(ctx).Infof("merging files: %v", files)
-	carrying, isCarrier := handler.(carrier)
+	_, isCarrier := handler.(carrier)
 	merged := 0
 	for _, file := range files {
 		if isCarrier && strings.HasSuffix(file, handlers.CarryOnFile) {
-			continue // see mergeCarryOn
+			continue // see getCarriedOn
 		}
 		data := handler.NewDataStruct()
 		isFileCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
@@ -389,9 +428,11 @@ func (lc *LearnCore) processData(
 	if merged == 0 && (isCarrier || len(files) > 0) {
 		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
-	if isCarrier && lc.mergeCarryOn(ctx, ids, handler, carrying.CarryOnPath(state)) {
-		isCompressEnable = true
+	isCarriedCompressed, err := lc.getCarriedOn(ctx, ids, handler, state)
+	if err != nil {
+		return false, nil, err
 	}
+	isCompressEnable = isCompressEnable || isCarriedCompressed
 
 	state = handler.ProcessData(ctx, state)
 	log.WithContext(ctx).Debugf("new state: %.512v", fmt.Sprintf("%+v", state))

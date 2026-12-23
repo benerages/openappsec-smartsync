@@ -49,7 +49,7 @@ func (c *CentralDataCollector) NewDataStruct() interface{} {
 func (c *CentralDataCollector) MergeData(data interface{}) {
 	log.Debugf("CentralDataCollector.MergeData ids: %+v", c.ids)
 	centralData, ok := data.(*models.CentralDataWrapper)
-	if !ok || centralData == nil {
+	if !ok || centralData == nil || centralData.Data == nil {
 		return
 	}
 	if c.data == nil {

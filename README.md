@@ -9,7 +9,11 @@ Changes to upstream:
 - A file that has expired between listing and reading, usually the data carried over from the last window, no longer discards the new data of the window. Upstream stops there, so small sites learn more slowly.
 - "Benign" for a parameter name has an effect. The local tuning service wrote this type as `parametername`, and upstream only knows `parameterName`.
 - The detection of scanners starts. Upstream waits for a state file that nothing creates, so a scanner counts as an ordinary source. A source that sends the same suspicious pattern to three or more parameters now no longer counts for the learning, unless the source or the parameter is marked "Benign".
-- Data with too few sources waits for up to 24 hours. Upstream only looks at it in the very next window of two hours, so a site without any traffic in one window, for example at night, starts again from zero. While it waits, the level of what is already learned for this parameter does not go down. This needs [our storage image](https://github.com/benerages/openappsec-smartsync-shared-files) from 1.1.38-2 on, which keeps this data long enough.
+- Data with too few sources waits for up to 24 hours, counted for each source from the last window it was seen in. Upstream only looks at it in the very next window of two hours, so a site without any traffic in one window, for example at night, starts again from zero. While it waits, the level of what is already learned for this parameter does not go down, also not through a few visitors who send nothing suspicious. This needs [our storage image](https://github.com/benerages/openappsec-smartsync-shared-files) from 1.1.38-2 on, which keeps this data long enough.
+- The level of an indicator does not fall below 0. Upstream lets each window with a scanner lower it further, so ordinary users then need many more windows to make up for that.
+- A damaged state of the scanners detector is replaced, and while its new data cannot be read, the scanners already known still do not count.
+- If the storage cannot be reached or reports an error of its own, reading is tried three times. Without the waiting data a window is not processed, so that data is not lost.
+- The centralized data of the agents, which is off by default, is also learned without the scanners detector, with a file without data (`{}`) among it, and together with the data that waits.
 - Paths that only scanners ask for, such as `/.env`, `/.git/config` or `/.ssh/`, are never learned from ordinary sources, and what was already learned for them is removed with the next data of the site. Trusted sources from the policy are not affected. Scanners often use a new address for each visit, so they count as many users and make these paths look normal. The list blocks nothing by itself. It only has [paths that no service needs](internal/app/learning/handlers/never_learned.go), and only from the root of a site: `/user/project/src/.env` is learned as before. If a site does serve such a file, use an exception, or `LEARN_ALL_PATHS=true` to turn the list off.
 - Type learning carries data over from the last window of a day to the first of the next. Upstream assumes windows of one hour; the agent uses two hours.
 - Built with current versions of Go and Alpine, and with an updated compression library. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
@@ -43,8 +47,8 @@ Instructions how to install golang can be found here: https://go.dev/doc/install
 2. Build using golang
 
 ```bash
- $ git clone https://github.com/openappsec/smartsync.git
- $ cd smartsync/
+ $ git clone https://github.com/benerages/openappsec-smartsync.git
+ $ cd openappsec-smartsync/
  $ go build -o server ./cmd/server/main.go
 ```
 
@@ -54,8 +58,8 @@ Instructions how to install golang can be found here: https://go.dev/doc/install
 2. Build docker image using docker client
 
 ```bash
- $ git clone https://github.com/openappsec/smartsync.git
- $ cd smartsync/
+ $ git clone https://github.com/benerages/openappsec-smartsync.git
+ $ cd openappsec-smartsync/
  $ docker build -f build/package/Dockerfile . -t smartsync
 ```
 
