@@ -394,3 +394,71 @@ func TestCarryOnGoesToTheNextWindowOfTheAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestNeverLearnedPaths(t *testing.T) {
+	const never, learned = false, true
+	run := func(key, decisions, before string) string {
+		m := &memory{files: map[string]string{
+			state: before,
+			"T/A/Indicators/Confidence/window_1_1/agent/data.data": strings.Replace(
+				window(`["1","2","3"]`, `["1","2","3"]`), "url_param#q", key, 1),
+			"T/A/tuning/decisions.data": `{"decisions":[` + decisions + `]}`,
+		}}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		return m.files[state]
+	}
+	for key, want := range map[string]bool{
+		"url#/.env":            never,
+		"url#/.env.production": never,
+		"url#/.git/config":     never,
+		"url#/.git/logs/HEAD":  never,
+		"url#/.ssh/id_rsa":     never,
+		"url#/.svn":            never,
+		"body#/.env":           never,
+		"url#/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php": never,
+		// other ways to write the same path
+		"url#//.env":            never,
+		"url#/%2eenv":           never,
+		"url#/.%65nv":           never,
+		"url#/.ENV":             never,
+		"url#/a/../.git/config": never,
+
+		"url#/":                               learned,
+		"url#/.environment":                   learned,
+		"url#/.env.example":                   learned,
+		"url#/.git/HEAD":                      learned,
+		"url#/.git/info/refs":                 learned,
+		"url#/.sshkeys":                       learned,
+		"url#/.ssh/../login":                  learned,
+		"url#/.well-known/openid":             learned,
+		"url#/user/project/src/branch/x/.env": learned,
+		"url#/user/project.git/config":        learned,
+		"url#/wp-config.php":                  learned,
+		"url#/wp-login.php":                   learned,
+		"url#/%zz":                            learned,
+		"url_param#/.env":                     learned,
+		"url_param#.env":                      learned,
+		"header#x":                            learned,
+	} {
+		if got := strings.Contains(run(key, "", emptyData), `"x"`); got != want {
+			t.Errorf("%v: learned %v instead of %v", key, got, want)
+		}
+	}
+
+	// what was learned before is removed, also if the window has nothing about it, and the rest stays
+	const before = `{"version":1,
+		"confidence_set":[{"key":"url#/.env","value":{"first":["old"],"second":0}},{"key":"url#/a","value":{"first":["kept1"],"second":0}}],
+		"confidence_levels":[{"key":"url#/.git/config","value":[{"key":"old","value":81}]},{"key":"url#/a","value":[{"key":"kept2","value":81}]}]}`
+	after := run("url_param#q", "", before)
+	if strings.Contains(after, "old") || !strings.Contains(after, "kept1") || !strings.Contains(after, "kept2") {
+		t.Errorf("wrong state: %v", after)
+	}
+	// a decision goes first
+	if after = run("url#/.env", `{"decision":"benign","eventType":"parameterName","eventTitle":"/.env"}`, before); !strings.Contains(after, `"x"`) {
+		t.Errorf("the decision has no effect: %v", after)
+	}
+	t.Setenv("LEARN_ALL_PATHS", "true")
+	if after = run("url#/.env", "", before); !strings.Contains(after, `"x"`) || !strings.Contains(after, "old") {
+		t.Errorf("the list is not turned off: %v", after)
+	}
+}
