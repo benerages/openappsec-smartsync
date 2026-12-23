@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"openappsec.io/smartsync-service/models"
+	"os"
 	"time"
 
 	"openappsec.io/ctxutils"
@@ -146,7 +147,16 @@ func (a *Adapter) GetFile(ctx context.Context, tenantID string, path string, out
 	return isCompressed, nil
 }
 
-// getFileWithRetry tries again if the storage does not answer or has a problem of its own (ClassBadGateway)
+// connectionClass returns the class for a failed connection. After a timeout no second attempt follows:
+// it takes minutes, and the lock of the window does not last that long.
+func connectionClass(err error) errors.Class {
+	if os.IsTimeout(err) {
+		return errors.ClassInternal
+	}
+	return errors.ClassBadGateway
+}
+
+// getFileWithRetry tries again if the storage cannot be reached or has a problem of its own (ClassBadGateway)
 func (a *Adapter) getFileWithRetry(ctx context.Context, tenantID string, path string) ([]byte, error) {
 	var content []byte
 	var err error
@@ -184,7 +194,7 @@ func (a *Adapter) getFile(ctx context.Context, tenantID string, path string) ([]
 
 	resp, err := a.HTTPClient.Do(req.WithContext(ctx))
 	if err != nil {
-		return []byte{}, errors.Wrapf(err, "failed to get from %v", u.String()).SetClass(errors.ClassBadGateway)
+		return []byte{}, errors.Wrapf(err, "failed to get from %v", u.String()).SetClass(connectionClass(err))
 	}
 	defer resp.Body.Close()
 
@@ -201,7 +211,7 @@ func (a *Adapter) getFile(ctx context.Context, tenantID string, path string) ([]
 
 	resBody, bodyErr := ioutil.ReadAll(resp.Body)
 	if bodyErr != nil {
-		return []byte{}, errors.Wrapf(bodyErr, "read body from get file resp failed: %v", u.String()).SetClass(errors.ClassBadGateway)
+		return []byte{}, errors.Wrapf(bodyErr, "read body from get file resp failed: %v", u.String()).SetClass(connectionClass(bodyErr))
 	}
 	return resBody, nil
 }

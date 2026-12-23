@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"openappsec.io/errors"
 )
@@ -17,12 +19,11 @@ type configuration string
 func (c configuration) GetString(string) (string, error) { return string(c), nil }
 
 // storage answers with these statuses one after the other, and with the content for 200
-func storage(t *testing.T, content string, statuses ...int) (*Adapter, *int) {
+func storage(t *testing.T, content string, statuses ...int) (*Adapter, *atomic.Int32) {
 	t.Helper()
-	requests := 0
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		status := statuses[min(requests, len(statuses)-1)]
-		requests++
+		status := statuses[min(int(requests.Add(1)), len(statuses))-1]
 		writer.WriteHeader(status)
 		if status == http.StatusOK {
 			_, _ = writer.Write([]byte(content))
@@ -50,7 +51,7 @@ func TestDamagedFiles(t *testing.T) {
 func TestReadErrors(t *testing.T) {
 	for name, test := range map[string]struct {
 		statuses []int
-		requests int
+		requests int32
 		ok       bool
 	}{
 		"brief":     {[]int{500, 200}, 2, true},
@@ -63,8 +64,8 @@ func TestReadErrors(t *testing.T) {
 			adapter, requests := storage(t, `{"a":1}`, test.statuses...)
 			var out struct{ A int }
 			_, err := adapter.GetFile(context.Background(), "T", "/file", &out)
-			if (err == nil) != test.ok || *requests != test.requests {
-				t.Errorf("%v requests, error %v", *requests, err)
+			if (err == nil) != test.ok || requests.Load() != test.requests {
+				t.Errorf("%v requests, error %v", requests.Load(), err)
 			}
 			if errors.IsClass(err, errors.ClassBadInput) {
 				t.Errorf("a file that was not read is not damaged: %v", err)
@@ -73,5 +74,24 @@ func TestReadErrors(t *testing.T) {
 				t.Errorf("not found: %v", got)
 			}
 		})
+	}
+}
+
+func TestNoSecondAttemptAfterATimeout(t *testing.T) { // the limit is two minutes, longer than that the lock does not last
+	var requests atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requests.Add(1)
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+	adapter, err := NewAdapter(configuration(strings.TrimPrefix(server.URL, "http://")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.HTTPClient.Timeout = 100 * time.Millisecond
+	if _, err := adapter.GetFile(context.Background(), "T", "/file", &struct{}{}); err == nil || requests.Load() != 1 {
+		t.Errorf("%v requests, error %v", requests.Load(), err)
 	}
 }

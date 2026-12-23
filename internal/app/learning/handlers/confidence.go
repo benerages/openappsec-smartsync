@@ -350,6 +350,9 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	}
 	// a late window does not turn back the time
 	newState.LastWindow = max(current, stateStruct.LastWindow)
+	if c.isTooOld(current, newState.LastWindow) {
+		return newState // its data does not wait any more, and it has not used what waits for the next one
+	}
 	// a late window has used the data that waits for the next one, so that is replaced in any case
 	if len(carryOnData.WindowLogger) > 0 || current <= stateStruct.LastWindow {
 		carryOnData.Older = olderThan(newState.LastWindow, carryOnData.WindowLogger, lastSeen, current)
@@ -681,7 +684,7 @@ func (c *ConfidenceCalculator) CarryOnPath(state models.State) string {
 	if last == 0 { // the state is from a version that did not save it
 		return c.carryOnPath(current)
 	}
-	if c.isTooOld(last, current) {
+	if c.isTooOld(last, current) || c.isTooOld(current, last) {
 		return ""
 	}
 	return c.carryOnPath(last + 1)

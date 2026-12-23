@@ -676,3 +676,13 @@ func TestCentralDataWithoutScannerState(t *testing.T) {
 		}
 	}
 }
+
+func TestVeryLateWindowStaysAlone(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	if got := learnWindows(t, m, "101_8:1,2", "100_0:3"); got != 0 {
+		t.Errorf("level %v, sources of more than 24 hours apart count together", got)
+	}
+	if got := learnWindows(t, m, "101_9:4"); got != 25 {
+		t.Errorf("level %v instead of 25, the late window took the waiting data", got)
+	}
+}
