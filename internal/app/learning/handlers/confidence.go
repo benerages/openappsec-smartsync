@@ -351,7 +351,7 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 }
 
 // forgetNeverLearned removes the paths that are never learned from the new data and from what was learned before.
-// A decision "benign" goes first.
+// A decision "benign" for the path goes first.
 func (c *ConfidenceCalculator) forgetNeverLearned(ctx context.Context, stateModel confidenceDataMaps) {
 	if learnAllPaths() {
 		return

@@ -3,9 +3,10 @@
 package handlers
 
 import (
-	"net/url"
 	"os"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -55,27 +56,42 @@ var neverLearnedFiles = map[string]bool{
 	"/wp-config.php.swp":  true,
 	"/wp-config.php.txt":  true,
 	"/wp-config.php~":     true,
-
-	"/vendor/phpunit/phpunit/src/util/php/eval-stdin.php": true,
 }
 
 // with everything below them
-var neverLearnedDirs = []string{"/.git/logs", "/.ssh", "/.svn"}
+var neverLearnedDirs = []string{
+	"/.git/logs",
+	"/.ssh",
+	"/.svn",
+	"/vendor/phpunit/phpunit/src/util/php/eval-stdin.php",
+}
+
+var (
+	percentEncoded = regexp.MustCompile("%[0-9a-fA-F]{2}")
+	pathParameter  = regexp.MustCompile(";[^/]*") // /.env;x=1 is /.env for some servers
+)
+
+func decodePercent(text string) string {
+	return percentEncoded.ReplaceAllStringFunc(text, func(code string) string {
+		value, _ := strconv.ParseUint(code[1:], 16, 8)
+		return string([]byte{byte(value)})
+	})
+}
 
 func learnAllPaths() bool {
 	return strings.EqualFold(os.Getenv(learnAllPathsEnv), "true")
 }
 
 // isNeverLearned tells whether a key is a path of the list. The agent writes the path as it was requested,
-// so other ways to write the same path are recognised as well.
+// so other ways to write the same path are recognised as well. A body parameter with such a name looks the same.
 func isNeverLearned(key string) bool {
 	location, requested, _ := strings.Cut(key, "#")
 	if (location != "url" && location != "body") || !strings.HasPrefix(requested, "/") {
 		return false
 	}
-	if decoded, err := url.PathUnescape(requested); err == nil {
-		requested = decoded
-	}
+	requested = strings.TrimSuffix(requested, keySuffixBase64)
+	requested = decodePercent(decodePercent(requested)) // scanners also encode twice
+	requested = pathParameter.ReplaceAllString(strings.ReplaceAll(requested, "\\", "/"), "")
 	requested = strings.ToLower(path.Clean(requested))
 	if neverLearnedFiles[requested] {
 		return true

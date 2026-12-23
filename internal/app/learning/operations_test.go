@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -401,7 +403,7 @@ func TestNeverLearnedPaths(t *testing.T) {
 		m := &memory{files: map[string]string{
 			state: before,
 			"T/A/Indicators/Confidence/window_1_1/agent/data.data": strings.Replace(
-				window(`["1","2","3"]`, `["1","2","3"]`), "url_param#q", key, 1),
+				window(`["1","2","3"]`, `["1","2","3"]`), `"url_param#q"`, strconv.Quote(key), 1),
 			"T/A/tuning/decisions.data": `{"decisions":[` + decisions + `]}`,
 		}}
 		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
@@ -422,6 +424,13 @@ func TestNeverLearnedPaths(t *testing.T) {
 		"url#/.%65nv":           never,
 		"url#/.ENV":             never,
 		"url#/a/../.git/config": never,
+		"url#/%252eenv":         never,
+		"url#/%2essh/100%":      never,
+		`url#/.git\config`:      never,
+		"url#/..;/.env":         never,
+		"url#/.env;a=1":         never,
+		"body#/.env.#base64":    never,
+		"url#/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php/x": never,
 
 		"url#/":                               learned,
 		"url#/.environment":                   learned,
@@ -430,6 +439,7 @@ func TestNeverLearnedPaths(t *testing.T) {
 		"url#/.git/info/refs":                 learned,
 		"url#/.sshkeys":                       learned,
 		"url#/.ssh/../login":                  learned,
+		"url#/login;/.env/x":                  learned,
 		"url#/.well-known/openid":             learned,
 		"url#/user/project/src/branch/x/.env": learned,
 		"url#/user/project.git/config":        learned,
@@ -447,18 +457,36 @@ func TestNeverLearnedPaths(t *testing.T) {
 
 	// what was learned before is removed, also if the window has nothing about it, and the rest stays
 	const before = `{"version":1,
-		"confidence_set":[{"key":"url#/.env","value":{"first":["old"],"second":0}},{"key":"url#/a","value":{"first":["kept1"],"second":0}}],
-		"confidence_levels":[{"key":"url#/.git/config","value":[{"key":"old","value":81}]},{"key":"url#/a","value":[{"key":"kept2","value":81}]}]}`
-	after := run("url_param#q", "", before)
-	if strings.Contains(after, "old") || !strings.Contains(after, "kept1") || !strings.Contains(after, "kept2") {
-		t.Errorf("wrong state: %v", after)
+		"confidence_set":[{"key":"url#/.env","value":{"first":["set1"],"second":0}},{"key":"url#/a","value":{"first":["set2"],"second":0}}],
+		"confidence_levels":[{"key":"url#/.git/config","value":[{"key":"level1","value":81}]},{"key":"url#/a","value":[{"key":"level2","value":81}]}]}`
+	check := func(name, after string, want ...string) {
+		t.Helper()
+		for _, value := range []string{"x", "set1", "set2", "level1", "level2"} {
+			if got := strings.Contains(after, strconv.Quote(value)); got != slices.Contains(want, value) {
+				t.Errorf("%v: %v is there: %v", name, value, got)
+			}
+		}
 	}
-	// a decision goes first
-	if after = run("url#/.env", `{"decision":"benign","eventType":"parameterName","eventTitle":"/.env"}`, before); !strings.Contains(after, `"x"`) {
-		t.Errorf("the decision has no effect: %v", after)
-	}
+	check("another key", run("url_param#q", "", before), "x", "set2", "level2")
+	check("a path of the list", run("url#/.env", "", before), "set2", "level2")
+	check("benign", run("url#/.env", `{"decision":"benign","eventType":"parameterName","eventTitle":"/.env"}`, before),
+		"x", "set1", "set2", "level2")
 	t.Setenv("LEARN_ALL_PATHS", "true")
-	if after = run("url#/.env", "", before); !strings.Contains(after, `"x"`) || !strings.Contains(after, "old") {
-		t.Errorf("the list is not turned off: %v", after)
+	check("turned off", run("url#/.env", "", before), "x", "set1", "set2", "level1", "level2")
+}
+
+func TestNeverLearnedPathsDoNotWait(t *testing.T) {
+	for _, syncType := range []models.SyncType{models.IndicatorsConfidence, models.TypesConfidence} {
+		dir := fmt.Sprintf("T/A/%v/", syncType)
+		one := strings.Replace(window(`["1"]`, `["1"]`), "url_param#q", "body#/.env", 1)
+		m := &memory{files: map[string]string{
+			dir + "remote/confidence.data":        `{"version":1,"last_window":13}`,
+			dir + "window_1_2/agent/data.data":    one,
+			dir + "window_1_2/msrv/carry-on.data": one, // of a version before the list
+		}}
+		sync1(t, m, syncType, "window_1_2")
+		if data, ok := m.files[dir+"window_1_3/msrv/carry-on.data"]; ok {
+			t.Errorf("%v: carried on: %v", syncType, data)
+		}
 	}
 }
