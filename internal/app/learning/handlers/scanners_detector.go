@@ -138,13 +138,11 @@ func mergeStateToSnapshot(sdState *scannerState, mergedSnapshots scannersDetectM
 	for _, snapshot := range sdState.LastMonitors {
 		for source, keyData := range snapshot.Monitor {
 			if _, ok := mergedSnapshots.Monitor[source]; !ok {
-				mergedSnapshots.Monitor[source] = keyData
-				continue
+				mergedSnapshots.Monitor[source] = map[string]map[string]bool{}
 			}
 			for key, indicatorsSet := range keyData {
 				if _, ok := mergedSnapshots.Monitor[source][key]; !ok {
-					mergedSnapshots.Monitor[source][key] = indicatorsSet
-					continue
+					mergedSnapshots.Monitor[source][key] = map[string]bool{} // a copy, the state stays as it is
 				}
 				for indicator := range indicatorsSet {
 					mergedSnapshots.Monitor[source][key][indicator] = true

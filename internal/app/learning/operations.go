@@ -10,6 +10,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork of benerages, see README.md
 
 package learning
 
@@ -115,7 +116,7 @@ func (lc *LearnCore) handlersFactory(ctx context.Context, id models.SyncID) (map
 			MinIntervals:   5,
 			RatioThreshold: 0.8,
 			NullObject:     "unknown",
-			Interval:       time.Hour,
+			Interval:       2 * time.Hour, // as in the agent
 		}
 		ret[id] = handlers.NewConfidenceCalculator(id, params, lc.getTuningDecisions(ctx, id), lc.repo)
 	case models.TypesTrusted:
@@ -235,9 +236,15 @@ func (lc *LearnCore) mergeAgentFiles(
 		log.WithContext(ctx).Infof("no files to merge for: %v", ids)
 		return isCompressEnable, errors.Errorf("no files to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
+	merged := 0
 	for _, file := range files {
 		data := dataCollector.NewDataStruct()
 		fileIsCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
+		if errors.IsClass(err, errors.ClassNotFound) {
+			// expired since the list was made; the other files still count
+			log.WithContext(ctx).Warnf("file %v is gone, going on without it", file)
+			continue
+		}
 		if err != nil {
 			return isCompressEnable, errors.Wrapf(err, "failed to get file: %v", file)
 		}
@@ -245,6 +252,10 @@ func (lc *LearnCore) mergeAgentFiles(
 			isCompressEnable = true
 		}
 		dataCollector.MergeData(data)
+		merged++
+	}
+	if merged == 0 {
+		return isCompressEnable, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
 	return isCompressEnable, nil
 }
@@ -259,7 +270,8 @@ func (lc *LearnCore) syncWorker(ctx context.Context, syncHandlers map[models.Syn
 			log.WithContext(ctx).Infof("handle dependency of: %v", ids)
 			err := lc.syncWorker(ctx, dependenciesHandlers)
 			if err != nil {
-				return errors.Wrap(err, "failed to sync dependency")
+				// better to learn without the scanners detector than not at all
+				log.WithContext(ctx).Warnf("going on without a dependency of %v: %v", ids, err)
 			}
 		}
 		err := lc.syncWorkerSingleHandler(ctx, ids, handler)
@@ -280,8 +292,12 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 		if !errors.IsClass(err, errors.ClassNotFound) {
 			return errors.Wrapf(err, "failed to get state from: %v", statePath)
 		}
-		go lc.copyAgentState(ctx, ids, handler, state)
-		return nil
+		if state.GetOriginalPath(ids) != "" {
+			go lc.copyAgentState(ctx, ids, handler, state)
+			return nil
+		}
+		// the agent has no state of its own to copy (scanners detector): start with an empty one
+		log.WithContext(ctx).Infof("no state yet for %+v, starting with an empty one", ids)
 	}
 	log.WithContext(ctx).Debugf("got state: %.512v", fmt.Sprintf("%+v", state))
 	if state.ShouldRebase() {
@@ -318,17 +334,28 @@ func (lc *LearnCore) processData(
 		return false, nil, errors.Wrap(err, "failed to get files list")
 	}
 	log.WithContext(ctx).Infof("merging files: %v", files)
+	merged := 0
 	for _, file := range files {
 		data := handler.NewDataStruct()
-		isCompressEnable, err = lc.repo.GetFile(ctx, ids.TenantID, file, data)
-		if isCompressEnable {
+		isFileCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
+		if isFileCompressed {
 			// in case of mixed compressed and not compressed - use compression
+			isCompressEnable = true
 			handler.SetCompressionEnabled()
+		}
+		if errors.IsClass(err, errors.ClassNotFound) {
+			// expired since the list was made; the other files still count
+			log.WithContext(ctx).Warnf("file %v is gone, going on without it", file)
+			continue
 		}
 		if err != nil {
 			return false, nil, errors.Wrapf(err, "failed to get file: %v", file)
 		}
 		handler.MergeData(data)
+		merged++
+	}
+	if len(files) > 0 && merged == 0 {
+		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
 	}
 
 	state = handler.ProcessData(ctx, state)

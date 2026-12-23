@@ -10,6 +10,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork of benerages, see README.md
 
 package handlers
 
@@ -192,7 +193,7 @@ func (c *CentralDataCollector) GetAllHandlers(ctx context.Context, baseIds model
 				MinIntervals:   5,
 				RatioThreshold: 0.8,
 				NullObject:     "unknown",
-				Interval:       time.Hour,
+				Interval:       2 * time.Hour, // as in the agent
 			}
 			handler = NewConfidenceCalculator(ids, params, tuningDecisions, c.repo)
 		case models.TypesTrusted:

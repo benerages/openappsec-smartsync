@@ -1,6 +1,6 @@
 module openappsec.io/smartsync-service
 
-go 1.18
+go 1.25
 
 replace (
 	openappsec.io/configuration => ./dependencies/openappsec.io/configuration
@@ -37,7 +37,7 @@ require (
 	github.com/go-redis/redis/v8 v8.11.5 // indirect
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
-	github.com/klauspost/compress v1.15.2 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/magiconair/properties v1.8.5 // indirect
 	github.com/mitchellh/mapstructure v1.4.2 // indirect
 	github.com/opentracing/opentracing-go v1.2.0 // indirect
