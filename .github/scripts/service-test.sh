@@ -49,23 +49,25 @@ def put(path, body):
     status, answer = call("PUT", STORAGE + path, body)
     assert status == 200, (path, status, answer)
 
-def learn(asset, seen, decisions=(), scanner=None):
-    """Two windows: the first only creates the state. Returns the level of the indicator."""
+def learn(asset, windows, decisions=(), scanners=(), every=ALL):
+    """The sources that send the indicator in each window, or None for a window without traffic. Returns its level."""
     if decisions:
         put(f"T/{asset}/tuning/decisions.data", {"decisions": decisions})
     path = f"T/{asset}/Indicators/Confidence"
     level = None
-    for number in 1, 2:
+    for number, seen in enumerate(windows, 1):
+        if seen is None:
+            continue
         window = f"window_1_{number}"
-        values = [{"key": "", "value": ALL}, {"key": "x", "value": seen}]
+        values = [{"key": "", "value": every or seen}, {"key": "x", "value": seen}]
         # a parameter that is always learned, to see when the window is done
         done, others = f"url_param#done{number}", ["10.1.0.1", "10.1.0.2", "10.1.0.3"]
         put(f"{path}/{window}/agent/data.data", {"window_logger": [
             {"key": "url_param#q", "value": values},
             {"key": done, "value": [{"key": "", "value": others}, {"key": "x", "value": others}]}]})
-        if scanner:
+        if scanners:
             keys = [{"key": key, "value": ["x"]} for key in "abc"]
-            put(f"T/{asset}/ScannersDetector/{window}/agent/data.data", {"monitor": [{"key": scanner, "value": keys}]})
+            put(f"T/{asset}/ScannersDetector/{window}/agent/data.data", {"monitor": [{"key": scanner, "value": keys} for scanner in scanners]})
         status, answer = call("POST", "http://smartsync/api/sync", {"assetId": asset, "type": "Indicators/Confidence", "windowId": window})
         assert status == 200, (window, status, answer)
         def levels():
@@ -76,12 +78,19 @@ def learn(asset, seen, decisions=(), scanner=None):
         level = wait(f"{asset}, {window}", levels).get("url_param#q", 0)
     return level
 
+ONE = ALL[:1]
 benign = [{"decision": "benign", "eventType": "parametername", "eventTitle": "q"}]
+benign_sources = [{"decision": "benign", "eventType": "source", "eventTitle": source} for source in ALL]
 results = {
-    "three sources": (learn("three", ALL) > 0, True),
-    "one source of three": (learn("one", ALL[:1]) > 0, False),
-    "one source of three, benign parameter": (learn("benign", ALL[:1], benign) > 0, True),
-    "three sources, one of them a scanner": (learn("scanner", ALL, scanner=ALL[0]) > 0, False),
+    "three sources": (learn("three", [ALL] * 2) > 0, True),
+    "one source of three": (learn("one", [ONE] * 2) > 0, False),
+    "one source of three, benign parameter": (learn("benign", [ONE] * 2, benign) > 0, True),
+    "three sources, one of them a scanner": (learn("scanner", [ALL] * 2, scanners=ONE) > 0, False),
+    "three scanners, benign parameter": (learn("scanners-parameter", [ALL] * 2, benign, ALL) > 0, True),
+    "three scanners, benign sources": (learn("scanners-sources", [ALL] * 2, benign_sources, ALL) > 0, True),
+    "one scanner, a benign source": (learn("scanner-source", [ONE] * 2, benign_sources[:1], ONE, None) > 0, True),
+    "one new source in each window, one window without traffic":
+        (learn("quiet", [ALL[:1], ALL[1:2], None, ALL[2:]], every=None) > 0, True),
 }
 wrong = [f"{name}: learned {got}" for name, (got, want) in results.items() if got != want]
 print("\n".join(wrong) or "as expected")

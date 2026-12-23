@@ -50,7 +50,10 @@ func (m *memory) PostFile(_ context.Context, _ string, path string, _ bool, data
 func (m *memory) GetFilesList(_ context.Context, id models.SyncID) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prefix := fmt.Sprintf("%v/%v/%v/%v/", id.TenantID, id.AssetID, id.Type, id.WindowID)
+	prefix := fmt.Sprintf("%v/%v/%v/", id.TenantID, id.AssetID, id.Type)
+	if id.WindowID != "" {
+		prefix += id.WindowID + "/"
+	}
 	var list []string
 	for _, path := range m.gone {
 		if strings.HasPrefix(path, prefix) {
@@ -194,6 +197,114 @@ func TestScannerWindowsStayApart(t *testing.T) {
 	}
 	if got := strings.Count(m.files["T/A/ScannersDetector/remote/state.data"], `"b"`); got != 1 {
 		t.Errorf("the second window is there %v times: %v", got, m.files["T/A/ScannersDetector/remote/state.data"])
+	}
+}
+
+func TestDecisionsGoBeforeScannerDetection(t *testing.T) {
+	const all, benign = `["1","2","3"]`, `{"decision":"benign","eventType":%q,"eventTitle":%q}`
+	source := func(name string) string { return fmt.Sprintf(benign, "source", name) }
+	for name, test := range map[string]struct {
+		sources, scanners, decisions string
+		want                         bool
+	}{
+		"scanners":                             {all, "123", "", false},
+		"benign parameter":                     {all, "123", fmt.Sprintf(benign, "parameterName", "q"), true},
+		"benign parameter, few sources":        {`["1"]`, "1", fmt.Sprintf(benign, "parameterName", "q"), false},
+		"benign sources":                       {all, "123", source("1") + "," + source("2") + "," + source("3"), true},
+		"one benign source":                    {`["1"]`, "1", source("1"), true},
+		"a benign source and another scanner":  {`["1","2"]`, "12", source("1"), true},
+		"a scanner and another source, benign": {`["1","2"]`, "1", source("3"), false},
+	} {
+		var monitor []string
+		for _, scanner := range test.scanners {
+			monitor = append(monitor, fmt.Sprintf(
+				`{"key":"%c","value":[{"key":"a","value":["x"]},{"key":"b","value":["x"]},{"key":"c","value":["x"]}]}`, scanner))
+		}
+		m := &memory{files: map[string]string{
+			state: emptyData,
+			"T/A/Indicators/Confidence/window_1_1/agent/data.data": window(test.sources, test.sources),
+			"T/A/ScannersDetector/window_1_1/agent/data.data":      `{"monitor":[` + strings.Join(monitor, ",") + `]}`,
+			"T/A/tuning/decisions.data":                            `{"decisions":[` + test.decisions + `]}`,
+		}}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		if got := level(t, m); (got > 0) != test.want {
+			t.Errorf("%v: level %v", name, got)
+		}
+	}
+	// the scanner 2 does not count next to the benign source 1: 3 of 3 sources, not 4 of 4
+	levels := []float64{}
+	for _, sources := range []string{`["1"]`, `["1","2"]`} {
+		m := &memory{files: map[string]string{
+			state: emptyData,
+			"T/A/Indicators/Confidence/window_1_1/agent/data.data": window(sources, sources),
+			"T/A/ScannersDetector/window_1_1/agent/data.data": `{"monitor":[{"key":"2","value":[
+				{"key":"a","value":["x"]},{"key":"b","value":["x"]},{"key":"c","value":["x"]}]}]}`,
+			"T/A/tuning/decisions.data": `{"decisions":[` + source("1") + `]}`,
+		}}
+		sync1(t, m, models.IndicatorsConfidence, "window_1_1")
+		levels = append(levels, level(t, m))
+	}
+	if levels[0] <= 0 || levels[0] != levels[1] {
+		t.Errorf("levels %v, the scanner counts next to a benign source", levels)
+	}
+}
+
+func TestWindowsWithoutTraffic(t *testing.T) {
+	// each window has one new source; three are needed
+	for name, test := range map[string]struct {
+		windows string
+		want    float64
+	}{
+		"in a row":              {"100_1 100_2 100_3", 25},
+		"one is empty":          {"100_1 100_2 100_4", 25},
+		"every second is empty": {"100_1 100_3 100_5", 25},
+		"over midnight":         {"100_9 100_11 101_1", 25},
+		"24 hours":              {"100_1 100_2 101_3", 25},
+		"too old":               {"100_1 100_2 101_4", 0},
+		"counted only once":     {"100_1 100_2 100_4 100_6 100_8 100_10", 50}, // two times three sources
+	} {
+		m := &memory{files: map[string]string{state: emptyData}}
+		for number, id := range strings.Fields(test.windows) {
+			source := fmt.Sprintf(`["%v"]`, number)
+			m.files["T/A/Indicators/Confidence/window_"+id+"/agent/data.data"] = window(source, source)
+			sync1(t, m, models.IndicatorsConfidence, "window_"+id)
+		}
+		if got := level(t, m); got != test.want {
+			t.Errorf("%v: level %v instead of %v", name, got, test.want)
+		}
+	}
+}
+
+func TestUsedDataIsNotFoundAgain(t *testing.T) {
+	m := &memory{files: map[string]string{state: emptyData}}
+	for _, id := range []string{"1", "2", "4"} { // the threshold is reached in window 2; window 4 has a single source
+		sources := `["3"]`
+		if id == "1" {
+			sources = `["1","2"]`
+		}
+		m.files["T/A/Indicators/Confidence/window_1_"+id+"/agent/data.data"] = window(sources, sources)
+		sync1(t, m, models.IndicatorsConfidence, "window_1_"+id)
+	}
+	if got := level(t, m); got != 25 {
+		t.Errorf("level %v instead of 25, the data of window 1 counts twice", got)
+	}
+}
+
+func TestTypesAlsoSkipEmptyWindows(t *testing.T) {
+	const prefix = "T/A/Type/Confidence/"
+	m := &memory{files: map[string]string{prefix + "remote/confidence.data": emptyData}}
+	for number, id := range []string{"window_1_10", "window_2_0"} {
+		var sources []string
+		for i := 0; i < 5; i++ {
+			sources = append(sources, fmt.Sprintf(`"%v"`, 5*number+i))
+		}
+		list := strings.Join(sources, ",")
+		m.files[prefix+id+"/agent/data.data"] = fmt.Sprintf(
+			`{"window_logger":[{"key":"url_param#q","value":[{"key":"unknown","value":[%v]},{"key":"x","value":[%v]}]}]}`, list, list)
+		sync1(t, m, models.TypesConfidence, id)
+	}
+	if !strings.Contains(m.files[prefix+"remote/confidence.data"], `"value":25`) {
+		t.Errorf("not learned: %v", m.files[prefix+"remote/confidence.data"])
 	}
 }
 

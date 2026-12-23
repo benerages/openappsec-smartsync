@@ -323,6 +323,42 @@ func (lc *LearnCore) syncWorkerSingleHandler(ctx context.Context, ids models.Syn
 	return nil
 }
 
+// carrier is a handler that carries data with too few sources on to a later window
+type carrier interface {
+	FindCarryOn(files []string) string
+}
+
+// mergeMissedCarryOn merges the data carried on to an earlier window in which nothing was processed
+func (lc *LearnCore) mergeMissedCarryOn(ctx context.Context, ids models.SyncID, handler models.SyncHandler, windowFiles []string) bool {
+	c, ok := handler.(carrier)
+	if !ok || c.FindCarryOn(windowFiles) != "" {
+		return false
+	}
+	allWindows := ids
+	allWindows.WindowID = ""
+	files, err := lc.repo.GetFilesList(ctx, allWindows)
+	if err != nil {
+		log.WithContext(ctx).Warnf("going on without data of earlier windows, failed to get files list: %v", err)
+		return false
+	}
+	file := c.FindCarryOn(files)
+	if file == "" {
+		return false
+	}
+	data := handler.NewDataStruct()
+	isCompressed, err := lc.repo.GetFile(ctx, ids.TenantID, file, data)
+	if err != nil {
+		log.WithContext(ctx).Warnf("going on without data of earlier windows, failed to get %v: %v", file, err)
+		return false
+	}
+	log.WithContext(ctx).Infof("merging data of an earlier window: %v", file)
+	if isCompressed {
+		handler.SetCompressionEnabled()
+	}
+	handler.MergeData(data)
+	return isCompressed
+}
+
 func (lc *LearnCore) processData(
 	ctx context.Context,
 	ids models.SyncID,
@@ -356,6 +392,9 @@ func (lc *LearnCore) processData(
 	}
 	if len(files) > 0 && merged == 0 {
 		return false, nil, errors.Errorf("no files left to merge for: %v", ids).SetClass(errors.ClassNotFound)
+	}
+	if lc.mergeMissedCarryOn(ctx, ids, handler, files) {
+		isCompressEnable = true
 	}
 
 	state = handler.ProcessData(ctx, state)
