@@ -299,6 +299,10 @@ func TestCarriedDataCountsOnce(t *testing.T) {
 	if got := learnWindows(t, start(), "1_3:1", "1_1:2", "1_4:3"); got != 25 {
 		t.Errorf("data of a late window: level %v instead of 25", got)
 	}
+	// a late window uses the data that waits for window 4
+	if got := learnWindows(t, start(), "1_3:1,2", "1_1:3", "1_4:4"); got != 25 {
+		t.Errorf("used by a late window: level %v instead of 25", got)
+	}
 	// version 1.1.38-1 has used the data for window 2, and does not say so
 	m := start()
 	m.files[carryOn("1_2")] = window(`["1","2"]`, `["1","2"]`)

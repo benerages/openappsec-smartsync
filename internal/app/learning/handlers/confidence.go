@@ -335,7 +335,8 @@ func (c *ConfidenceCalculator) ProcessData(ctx context.Context, state models.Sta
 	}
 	// a late window does not turn back the time
 	newState.LastWindow = max(current, stateStruct.LastWindow)
-	if len(carryOnData.WindowLogger) > 0 {
+	// a late window has used the data that waits for the next one, so that is replaced in any case
+	if len(carryOnData.WindowLogger) > 0 || current <= stateStruct.LastWindow {
 		path := c.carryOnPath(newState.LastWindow + 1)
 		err := c.repo.PostFile(context.Background(), c.id.TenantID, path, c.compressData, carryOnData)
 		if err != nil {
