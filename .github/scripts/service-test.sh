@@ -105,3 +105,7 @@ wrong = [f"{name}: learned {got}" for name, (got, want) in results.items() if go
 print("\n".join(wrong) or "as expected")
 sys.exit(bool(wrong))
 EOF
+
+# debug writes whole learning files into the log
+if docker logs "$name-smartsync" 2>&1 | grep -q '"eventLogLevel":"debug"'; then echo "the log has debug messages by default"; exit 1; fi
+docker logs "$name-smartsync" 2>&1 | grep -q '"eventLogLevel":"info"' || { echo "the log has no messages at all"; exit 1; }
