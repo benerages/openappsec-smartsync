@@ -16,6 +16,7 @@ Changes to upstream:
 - The centralized data of the agents, which is off by default, is also learned without the scanners detector, with a file without data (`{}`) among it, and together with the data that waits.
 - Paths that only scanners ask for, such as `/.env`, `/.git/config` or `/.ssh/`, are never learned from ordinary sources, and what was already learned for them is removed with the next data of the site. Trusted sources from the policy are not affected. Scanners often use a new address for each visit, so they count as many users and make these paths look normal. The list blocks nothing by itself. It only has [paths that no service needs](internal/app/learning/handlers/never_learned.go), and only from the root of a site: `/user/project/src/.env` is learned as before. If a site does serve such a file, use an exception, or `LEARN_ALL_PATHS=true` to turn the list off.
 - Type learning carries data over from the last window of a day to the first of the next. Upstream assumes windows of one hour; the agent uses two hours.
+- The log level is `info`. Upstream uses `debug`, which writes everything that is learned into the log. `LOG_LEVEL=debug` turns it on again.
 - Built with current versions of Go and Alpine, and with an updated compression library. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
 - `.github/`: unit tests, a test with the other services, and the image.
 
